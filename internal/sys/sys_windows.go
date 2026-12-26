@@ -180,6 +180,46 @@ func freeSpace(dir string) (int64, bool) {
 	return int64(min(free, 1<<62)), true
 }
 
+// drive returns the serial number of the drive that p is on.
+func drive(p string) (uint64, bool) {
+	name, err := windows.UTF16PtrFromString(p)
+	if err != nil {
+		return 0, false
+	}
+	// The flag is needed to open folders. Without rights to read anything
+	// this works everywhere.
+	h, err := windows.CreateFile(name, 0, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return 0, false
+	}
+	defer windows.CloseHandle(h)
+	var info windows.ByHandleFileInformation
+	if windows.GetFileInformationByHandle(h, &info) != nil {
+		return 0, false
+	}
+	return uint64(info.VolumeSerialNumber), info.VolumeSerialNumber != 0
+}
+
+var setThreadExecutionState = windows.NewLazySystemDLL("kernel32.dll").NewProc("SetThreadExecutionState")
+
+// KeepAwake keeps the computer and its screen on until release is called.
+// Handhelds go to standby together with the screen. Windows remembers this
+// for a thread, so one has to wait for the end.
+func KeepAwake() (release func()) {
+	const continuous, system, display = 0x80000000, 1, 2
+	end, ended := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(ended)
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+		setThreadExecutionState.Call(continuous | system | display)
+		<-end
+		setThreadExecutionState.Call(continuous)
+	}()
+	return func() { close(end); <-ended }
+}
+
 // PickFolder shows the Windows folder picker. The title and the chosen
 // path travel in ways that no quote, umlaut or code page can break: as an
 // environment variable and as base64.

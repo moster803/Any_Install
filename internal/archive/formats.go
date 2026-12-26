@@ -456,7 +456,7 @@ func CopyFile(src, dst string) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(out, in); err != nil {
+	if _, err := io.Copy(out, counted{in}); err != nil {
 		out.Close()
 		return err
 	}

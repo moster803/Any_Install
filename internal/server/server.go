@@ -146,7 +146,7 @@ func (s *Server) handler(addr string) http.Handler {
 		"POST /api/launch":      s.handleLaunch,
 		"GET /api/cover/{game}": s.handleCover,
 		// These change files. The program must not end in the middle.
-		"POST /api/install":        s.changing(s.handleInstall),
+		"POST /api/install":        s.changing(s.remembered(s.handleInstall)),
 		"POST /api/toggle":         s.changing(s.handleToggle),
 		"POST /api/remove":         s.changing(s.handleRemove),
 		"POST /api/repair":         s.changing(s.handleRepair),

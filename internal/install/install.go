@@ -121,6 +121,8 @@ type Record struct {
 	// failed change could not be taken back completely. Undoing it (or
 	// Recover) finishes that.
 	Unfinished bool `json:"unfinished,omitempty"`
+	// halfUndone: the change itself was finished, only its undo was not.
+	halfUndone bool
 	// SavedTo is set by UndoLast: the folder with the files the player had
 	// changed or added since the change, "" if there were none.
 	SavedTo string `json:"-"`
@@ -305,7 +307,7 @@ func (tx *Tx) Apply(src archive.Source, plan Plan) error {
 	for _, ini := range plan.KeepIni {
 		b, err := tx.wait.read(ini)
 		if err == nil {
-			kept[ini] = ParseIni(string(b))
+			kept[ini] = parseIni(string(b), true)
 		} else if !os.IsNotExist(err) {
 			return err
 		}

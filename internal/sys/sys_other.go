@@ -119,6 +119,17 @@ func freeSpace(dir string) (int64, bool) {
 	return int64(st.Bavail) * int64(st.Bsize), true
 }
 
+func drive(p string) (uint64, bool) {
+	var st syscall.Stat_t
+	if err := syscall.Stat(p, &st); err != nil {
+		return 0, false
+	}
+	return uint64(st.Dev), true
+}
+
+// KeepAwake is only needed on Windows; under Linux the page does it.
+func KeepAwake() (release func()) { return func() {} }
+
 // PickFolder uses zenity or kdialog when available.
 func PickFolder(title string) (string, error) {
 	var cmd *exec.Cmd

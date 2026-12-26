@@ -19,7 +19,8 @@
 
   // Every open page has its own id, so the program knows when the last one
   // is gone.
-  const PAGE = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const newId = () => [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+  const PAGE = newId();
 
   // Files the program can open, the same list as in internal/archive.
   const ARCHIVES = ["zip", "7z", "rar", "jar", "mrpack"];
@@ -67,8 +68,8 @@
   const icon = (id, cls = "") => `<svg class="ic ${cls}" aria-hidden="true"><use href="#i-${id}"/></svg>`;
   const plural = (n, one, many, p = {}) => t(n === 1 ? one : many, { n, ...p });
 
-  async function api(method, path, body, raw) {
-    const opts = { method, headers: { "X-Token": TOKEN } };
+  async function api(method, path, body, raw, headers) {
+    const opts = { method, headers: { "X-Token": TOKEN, ...headers } };
     if (body !== undefined) {
       if (raw) opts.body = body;
       else { opts.headers["Content-Type"] = "application/json"; opts.body = JSON.stringify(body); }
@@ -862,6 +863,57 @@
     box.querySelector("b").textContent = t("progress", { p: percent, done: fmtSize(p.done, 1) || "0 MB", total: fmtSize(p.total, 1) });
   }
 
+  // Keeps a handheld from falling asleep. The browser stops that whenever
+  // the window is covered, so it has to be asked again.
+  let stayAwake = false, awake = null;
+  async function keepAwake(on) {
+    stayAwake = on;
+    if (on) awake = await navigator.wakeLock?.request("screen").catch(() => null);
+    if (!stayAwake) { awake?.release().catch(() => {}); awake = null; }
+  }
+  document.addEventListener("visibilitychange", () => { if (stayAwake && document.visibilityState === "visible") keepAwake(true); });
+
+  // Shows how far an install is until its answer is there.
+  async function watchInstall(answer) {
+    keepAwake(true);
+    const timer = setInterval(showProgress, 1000);
+    try { return await answer; } finally {
+      clearInterval(timer);
+      keepAwake(false);
+    }
+  }
+
+  // Asks for the answer of an install whose connection is gone: standby
+  // cuts it, but the program goes on.
+  async function installAnswer(id) {
+    for (let fails = 0; ;) {
+      const p = await api("GET", "/api/progress?run=" + id).catch((e) => { if (e.error !== "offline_app" || ++fails === 5) throw e; });
+      if (p?.answer) {
+        if (p.answer.status !== 200) throw p.answer.body;
+        return p.answer.body;
+      }
+      if (p && p.run !== id) throw { error: "offline_app" }; // it never got that far
+      if (p) fails = 0;
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+
+  // The window was opened again or loaded anew during an install.
+  async function resumeInstall() {
+    const p = await api("GET", "/api/progress").catch(() => null);
+    if (!p?.run) return;
+    S.busyHint = t("install_goes_on");
+    let error = null;
+    await run(t("install_resumed"), async () => {
+      try {
+        const res = await watchInstall(installAnswer(p.run));
+        const n = (res.installed || []).length;
+        toast(n ? plural(n, "done_1", "done_n") : t("done_0"));
+      } catch (e) { error = e; }
+    });
+    if (error) showError(error);
+  }
+
   async function install() {
     const items = selectedItems();
     if (!items.length || S.running) return;
@@ -871,14 +923,9 @@
     const total = S.scan.items.filter((it) => paths.has(it.path)).reduce((sum, it) => sum + (it.size || 0), 0);
     S.busyHint = (total > 500 * 1024 * 1024 ? t("big_download", { size: fmtSize(total) }) + " " : "") + t("install_goes_on");
     await run(busy, async () => {
-      // A handheld would fall asleep in the middle of a long install.
-      const awake = await navigator.wakeLock?.request("screen").catch(() => null);
-      const timer = setInterval(showProgress, 1000);
-      let res;
-      try { res = await api("POST", "/api/install", { game: S.game, items }); } finally {
-        clearInterval(timer);
-        awake?.release().catch(() => {});
-      }
+      const id = newId();
+      const res = await watchInstall(api("POST", "/api/install", { game: S.game, items }, false, { "X-Run": id })
+        .catch((e) => { if (e.error !== "offline_app") throw e; return installAnswer(id); }));
       S.result = { ...res, installed: res.installed || [], skipped: res.skipped || [] };
       for (const it of items) {
         const k = selKey(it, it);
@@ -1075,8 +1122,10 @@
       });
     },
     async undo() {
+      // Trying again must not reach the change before this one.
+      const id = S.installed?.last?.id;
       await run(t("loading"), async () => {
-        const res = await api("POST", "/api/undo", { game: S.game });
+        const res = await api("POST", "/api/undo", { game: S.game, id });
         await loadInstalled();
         rescan(true);
         // What the user changed since then was moved aside, not deleted.
@@ -1246,6 +1295,7 @@
       render();
       return;
     }
+    await resumeInstall();
     const saved = S.state.game && S.state.games.find((g) => g.id === S.state.game && g.location.found);
     if (saved) {
       S.game = saved.id;

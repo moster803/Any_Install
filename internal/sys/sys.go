@@ -27,13 +27,33 @@ var ErrCancelled = errors.New("cancelled")
 // FreeSpace returns how many bytes can still be written at p, which need
 // not exist yet. ok is false if the system does not tell.
 func FreeSpace(p string) (free int64, ok bool) {
+	if p = existing(p); p == "" {
+		return 0, false
+	}
+	return freeSpace(p)
+}
+
+// SameDrive reports whether two places, which need not exist yet, are
+// surely on the same drive. Links lead to where they point.
+func SameDrive(a, b string) bool {
+	a, b = existing(a), existing(b)
+	if a == "" || b == "" {
+		return false
+	}
+	x, ok := drive(a)
+	y, ok2 := drive(b)
+	return ok && ok2 && x == y
+}
+
+// existing returns p or the closest folder above it that exists.
+func existing(p string) string {
 	for {
 		if _, err := os.Stat(p); err == nil {
-			return freeSpace(p)
+			return p
 		}
 		up := filepath.Dir(p)
 		if up == p {
-			return 0, false
+			return ""
 		}
 		p = up
 	}

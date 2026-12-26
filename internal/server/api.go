@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -373,7 +374,7 @@ func (s *Server) compare(g games.Game, loc games.Location, sources []source, res
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	m := games.Manager(loc)
-	s.recoverQuietly(g, loc, m)
+	s.recoverQuietly(g, loc)
 	inst := g.Installed(loc, m)
 	items, others = []itemView{}, []itemView{}
 	for i, src := range sources {
@@ -528,12 +529,13 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var want []wantedMod
+	read := map[string]analysis{} // by path; a pack is asked for each of its mods
 	for _, it := range req.Items {
 		if !s.sourceAllowed(it.Path) {
 			fail(w, http.StatusBadRequest, "failed", fmt.Errorf("source not allowed: %s", it.Path))
 			return
 		}
-		x, err := s.findMod(g, it.Path, it.Key)
+		x, err := s.findMod(g, it.Path, it.Key, read)
 		if err != nil {
 			name := x.f.Name
 			if name == "" {
@@ -612,14 +614,19 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// findMod looks up a mod the user ticked in its download.
-func (s *Server) findMod(g games.Game, p, key string) (wantedMod, error) {
+// findMod looks up a mod the user ticked in its download. read remembers
+// the downloads that were looked at for the same request.
+func (s *Server) findMod(g games.Game, p, key string, read map[string]analysis) (wantedMod, error) {
 	x := wantedMod{src: source{path: p, imported: samePath(filepath.Dir(p), s.importsDir())}}
 	var err error
 	if x.src.info, err = os.Stat(p); err != nil {
 		return x, err
 	}
-	a := s.analyze(g, x.src)
+	a, ok := read[p]
+	if !ok {
+		a = s.analyze(g, x.src)
+		read[p] = a
+	}
 	for _, f := range a.found {
 		if f.Key != key {
 			continue
@@ -683,20 +690,28 @@ func (s *Server) abort(w http.ResponseWriter, tx *install.Tx, m *install.Manager
 
 // recoverAll finishes or takes back what a crash or a power cut has
 // interrupted. The caller holds opMu.
-func recoverAll(m *install.Manager) error {
-	if r, ok := any(m).(interface{ Recover() error }); ok {
-		return r.Recover()
+func recoverAll(g games.Game, loc games.Location) error {
+	m := games.Manager(loc)
+	before := m.History()
+	err := m.Recover()
+	if len(before) > 0 && before[0].Unfinished {
+		after := m.History()
+		for i := range before {
+			if !slices.ContainsFunc(after, func(r install.Record) bool { return r.ID == before[i].ID }) {
+				forgetVersions(g, loc, &before[i])
+			}
+		}
 	}
-	return nil
+	return err
 }
 
 // recoverQuietly is for requests that only show something: they work
 // without it. Files of a running game are left alone.
-func (s *Server) recoverQuietly(g games.Game, loc games.Location, m *install.Manager) {
+func (s *Server) recoverQuietly(g games.Game, loc games.Location) {
 	if games.Running(g, loc) {
 		return
 	}
-	if err := recoverAll(m); err != nil {
+	if err := recoverAll(g, loc); err != nil {
 		log.Printf("recover %s: %v", g.ID(), err)
 	}
 }
@@ -714,7 +729,7 @@ func (s *Server) gameToChange(w http.ResponseWriter, id string) (games.Game, gam
 		fail(w, http.StatusConflict, "game_running", nil, "game", g.Name())
 		return nil, loc, false
 	}
-	if err := recoverAll(games.Manager(loc)); err != nil {
+	if err := recoverAll(g, loc); err != nil {
 		fail(w, http.StatusInternalServerError, "recover_failed", err, "game", g.Name(), "folder", loc.Backup, "cause", errorCode(err))
 		return nil, loc, false
 	}
@@ -741,7 +756,7 @@ func (s *Server) handleInstalled(w http.ResponseWriter, r *http.Request) {
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
 	m := games.Manager(loc)
-	s.recoverQuietly(g, loc, m)
+	s.recoverQuietly(g, loc)
 	items := g.Installed(loc, m)
 	if items == nil {
 		items = []games.Installed{}
@@ -752,7 +767,7 @@ func (s *Server) handleInstalled(w http.ResponseWriter, r *http.Request) {
 		"canLaunch": g.CanLaunch(loc),
 	}
 	if h := m.History(); len(h) > 0 {
-		resp["last"] = map[string]any{"time": h[0].Time, "action": h[0].Action, "mods": h[0].Mods, "unfinished": h[0].Unfinished}
+		resp["last"] = map[string]any{"id": h[0].ID, "time": h[0].Time, "action": h[0].Action, "mods": h[0].Mods, "unfinished": h[0].Unfinished}
 	}
 	switch gg := g.(type) {
 	case *games.EldenRing:
@@ -910,29 +925,39 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	// What the user sees as the last change and wants to undo.
+	// req.ID is what the user saw as the last change. Only that one is
+	// undone: when somebody tries again after an error, it may be gone in
+	// the meantime (see recoverAll), and the one before it has to stay.
 	last := s.lastChange(req.Game)
+	if req.ID == "" && last != nil {
+		req.ID = last.ID
+	}
 	g, loc, ok := s.gameToChange(w, req.Game)
 	if !ok {
 		return
 	}
-	rec := s.lastChange(req.Game)
-	if last != nil && (rec == nil || rec.ID != last.ID) {
-		// It was an interrupted change, which has just been taken back.
-		// The one before it stays.
-		rec = last
-	} else {
+	m := games.Manager(loc)
+	h := m.History()
+	at := slices.IndexFunc(h, func(r install.Record) bool { return r.ID == req.ID })
+	rec := &install.Record{ID: req.ID, SavedTo: m.SavedTo(req.ID)}
+	switch {
+	case at > 0:
+		fail(w, http.StatusConflict, "changed_since", nil)
+		return
+	case at == 0 || req.ID == "":
 		var err error
-		if rec, err = games.Manager(loc).UndoLast(); err != nil {
+		if rec, err = m.UndoLast(); err != nil {
 			mods := ""
-			if last != nil {
-				mods = strings.Join(last.Mods, ", ")
+			if at == 0 {
+				mods = strings.Join(h[0].Mods, ", ")
 			}
 			fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", mods)
 			return
 		}
+		forgetVersions(g, loc, rec)
+	case last != nil && last.ID == req.ID:
+		rec.Action, rec.Mods = last.Action, last.Mods
 	}
-	forgetVersions(g, loc, rec)
 	s.unmarkImports(g)
 	resp := map[string]any{"ok": true, "action": rec.Action, "mods": rec.Mods}
 	if rec.SavedTo != "" {

@@ -87,7 +87,9 @@ func writeFileAtomic(p string, data []byte) error {
 		return err
 	}
 	if _, err = f.Write(data); err == nil {
-		err = f.Sync() // or a power cut leaves an empty file under the new name
+		// Or a power cut leaves an empty file under the new name. A drive
+		// that cannot do that is no reason to stop.
+		_ = f.Sync()
 	}
 	if cerr := f.Close(); err == nil {
 		err = cerr
@@ -167,8 +169,9 @@ func (tx *Tx) writeRecord() error {
 // load reads a change: the record of a finished one, or the journal of one
 // that was cut off. A change that is still running is not returned.
 func (m *Manager) load(id string) (Record, bool) {
-	r, ok := readRecord(filepath.Join(m.dir(id), recordFile))
-	if !ok {
+	r, finished := readRecord(filepath.Join(m.dir(id), recordFile))
+	if !finished {
+		var ok bool
 		if m.busy(id) {
 			return r, false
 		}
@@ -177,7 +180,8 @@ func (m *Manager) load(id string) (Record, bool) {
 		}
 	}
 	if st, err := os.Stat(filepath.Join(m.dir(id), undoneFile)); err == nil && st.Size() > 0 {
-		r.Unfinished = true // the undo was cut off, Recover finishes it
+		// The undo was cut off, Recover finishes it.
+		r.Unfinished, r.halfUndone = true, finished
 	}
 	r.ID = id
 	for i := range r.Entries {

@@ -5,15 +5,29 @@ import "strings"
 // ParseIni reads "key = value" lines. Keys are lower case. Every value is
 // there twice: under its key alone, and under "[section]key" for files that
 // use the same key in several sections.
-func ParseIni(s string) map[string]string {
+func ParseIni(s string) map[string]string { return parseIni(s, false) }
+
+// parseIni can leave out lists: keys that are there several times in one
+// section.
+func parseIni(s string, noLists bool) map[string]string {
 	out := map[string]string{}
+	seen, list := map[string]bool{}, map[string]bool{}
 	section := "[]"
 	for _, line := range strings.Split(s, "\n") {
 		if name, ok := iniSection(line); ok {
 			section = name
 		} else if k, v, ok := iniLine(line); ok {
+			if seen[section+k] {
+				list[k], list[section+k] = true, true
+			}
+			seen[section+k] = true
 			out[k] = v
 			out[section+k] = v
+		}
+	}
+	if noLists {
+		for k := range list {
+			delete(out, k)
 		}
 	}
 	return out

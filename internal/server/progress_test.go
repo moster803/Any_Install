@@ -1,7 +1,11 @@
 package server
 
 import (
+	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -18,7 +22,8 @@ func TestInstallChecksSpace(t *testing.T) {
 	old := freeSpace
 	t.Cleanup(func() { freeSpace = old })
 	free := int64(150 << 20)
-	freeSpace = func(string) (int64, bool) { return free, true }
+	asked := ""
+	freeSpace = func(p string) (int64, bool) { asked = p; return free, true }
 
 	dl := clearDownloads(t, env)
 	files := map[string]string{"Mods/Big/ModInfo.xml": info7d("Big", "1"), "Mods/Big/data.bin": strings.Repeat("\x00", 200<<20)}
@@ -34,6 +39,10 @@ func TestInstallChecksSpace(t *testing.T) {
 		t.Error("the mod was installed anyway")
 	}
 
+	if filepath.Base(asked) != "AnyInstall-Backup" {
+		t.Errorf("asked for the space at %s", asked)
+	}
+
 	free = 1 << 30
 	before := archive.Unpacked.Load()
 	if code := call(t, s, "POST", base+"/api/install", body, &e); code != 200 {
@@ -44,6 +53,112 @@ func TestInstallChecksSpace(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(mods, "Big", "data.bin")); err != nil {
 		t.Error(err)
+	}
+}
+
+// The backup folder is on another drive than the mods: each mod only
+// passes through there, so two of them do not add up.
+func TestRoomForOtherDrive(t *testing.T) {
+	oldFree, oldSame := freeSpace, sameDrive
+	t.Cleanup(func() { freeSpace, sameDrive = oldFree, oldSame })
+	freeSpace = func(string) (int64, bool) { return 500 << 20, true }
+	mods := []modSize{{"d/A", 400 << 20}, {"d/B", 300 << 20}}
+	for _, same := range []bool{true, false} {
+		sameDrive = func(string, string) bool { return same }
+		err := roomFor("c", mods)
+		if same && (err == nil || err.need != 700<<20) || !same && err != nil {
+			t.Errorf("same drive %v: %v", same, err)
+		}
+	}
+	mods[0].need = 600 << 20
+	if err := roomFor("c", mods); err == nil || err.need != 600<<20 {
+		t.Errorf("the biggest mod does not fit through: %v", err)
+	}
+}
+
+// A mod that is a single file goes into place in one piece.
+func TestProgressCountsSingleFile(t *testing.T) {
+	s, base, env := testServer(t)
+	dl := clearDownloads(t, env)
+	p := filepath.Join(dl, "big.jar")
+	makeZip(t, p, 0, map[string]string{"fabric.mod.json": `{"schemaVersion":1,"id":"big","version":"1"}`})
+	st, _ := os.Stat(p)
+	before := archive.Unpacked.Load()
+	body := map[string]any{"game": "minecraft", "items": []any{map[string]string{"path": p, "key": firstKey(t, s, base, "minecraft", p)}}}
+	if code := call(t, s, "POST", base+"/api/install", body, nil); code != 200 {
+		t.Fatalf("answer %d", code)
+	}
+	if n := archive.Unpacked.Load() - before; n < st.Size() {
+		t.Errorf("%d bytes counted, want %d", n, st.Size())
+	}
+}
+
+func firstKey(t *testing.T, s *Server, base, game, p string) string {
+	t.Helper()
+	var scan scanResp
+	call(t, s, "GET", base+"/api/scan?game="+game, nil, &scan)
+	for _, it := range scan.Items {
+		if it.Path == p {
+			return it.Mods[0].Key
+		}
+	}
+	t.Fatalf("%s not found in %+v", p, scan)
+	return ""
+}
+
+// Standby cuts the connection of the page. The program goes on, and the
+// page gets the answer later.
+func TestAnswerIsKept(t *testing.T) {
+	s, base, env := testServer(t)
+	dl := clearDownloads(t, env)
+	p := filepath.Join(dl, "A.zip")
+	makeZip(t, p, 0, map[string]string{"A/ModInfo.xml": info7d("A", "1")})
+	key := firstKey(t, s, base, "7dtd", p)
+	type state struct {
+		Run    string
+		Answer *struct {
+			Status int
+			Body   struct{ Installed []struct{ Name string } }
+		}
+	}
+	ask := func(run string) (st state) {
+		call(t, s, "GET", base+"/api/progress?run="+run, nil, &st)
+		return st
+	}
+
+	s.opMu.Lock() // the install takes long
+	ctx, cut := context.WithCancel(context.Background())
+	b, _ := json.Marshal(map[string]any{"game": "7dtd", "items": []any{map[string]string{"path": p, "key": key}}})
+	req, _ := http.NewRequestWithContext(ctx, "POST", base+"/api/install", bytes.NewReader(b))
+	req.Header.Set("X-Token", s.Token)
+	req.Header.Set("X-Run", "one")
+	gone := make(chan bool)
+	go func() {
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+		close(gone)
+	}()
+	until := time.Now().Add(5 * time.Second)
+	for ask("one").Run != "one" && time.Now().Before(until) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := ask("one"); st.Run != "one" || st.Answer != nil {
+		t.Errorf("while it runs: %+v", st)
+	}
+	cut()
+	<-gone
+	s.opMu.Unlock()
+
+	st := ask("one")
+	for ; st.Answer == nil && time.Now().Before(until); st = ask("one") {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st.Run != "" || st.Answer == nil || st.Answer.Status != 200 || len(st.Answer.Body.Installed) != 1 {
+		t.Errorf("afterwards: %+v", st)
+	}
+	if st := ask("two"); st.Answer != nil {
+		t.Error("answer of another install")
 	}
 }
 

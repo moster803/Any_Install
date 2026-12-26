@@ -112,12 +112,13 @@ func main() {
 // Install, and waits until that is done. Showing its window instead would
 // look as if the new version had changed nothing.
 func waitForEnd(instFile, other string) bool {
-	text := "Any Install %s läuft noch. Wenn du sein Fenster noch siehst, schließe es. Klicke dann hier auf OK. Any Install %s startet danach von selbst.\n\n" +
-		"Any Install %[1]s is still running. If you can still see its window, close it. Then click OK here. Any Install %[2]s starts by itself after that."
-	for range 3 {
+	text := "Any Install %s läuft noch. Installiert es gerade etwas, warte erst, bis es fertig ist. Schließe dann sein Fenster und klicke hier auf OK. Any Install %s startet danach von selbst.\n\n" +
+		"Any Install %[1]s is still running. If it is installing something, wait until that is finished. Then close its window and click OK here. Any Install %[2]s starts by itself after that."
+	// It ends some seconds after its window was closed, or after three
+	// minutes if the window crashed.
+	for _, wait := range []int{30, 30, 200} {
 		sys.MessageBox("Any Install", fmt.Sprintf(text, other, version))
-		// It ends some seconds after its window was closed.
-		for range 30 {
+		for range wait {
 			if v := runningVersion(instFile); v == "" || v == version {
 				return true
 			}
@@ -125,6 +126,8 @@ func waitForEnd(instFile, other string) bool {
 		}
 	}
 	log.Printf("version %s is still running", other)
+	sys.MessageBox("Any Install", fmt.Sprintf("Any Install %s arbeitet noch. Versuch es in ein paar Minuten noch einmal. Hilft das nicht, starte den Computer neu.\n\n"+
+		"Any Install %[1]s is still working. Try again in a few minutes. If that does not help, restart the computer.", other))
 	return false
 }
 

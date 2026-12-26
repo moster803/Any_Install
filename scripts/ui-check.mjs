@@ -245,6 +245,42 @@ check("a big install shows how far it is", { game: "7dtd" }, async ({ pg }) => {
   await pg.waitForSelector(".done");
 });
 
+check("standby in the middle of an install", { game: "7dtd" }, async ({ pg }) => {
+  let id = "", installs = 0, asked = 0;
+  // The program gets the order, but the page never gets the answer.
+  await pg.route(/api\/install$/, async (r) => { installs++; id = r.request().headers()["x-run"]; await r.fetch(); await r.abort(); });
+  await pg.route(/api\/progress\?run=/, (r) => {
+    has(r.request().url(), "run=" + id, "asked for");
+    asked++;
+    if (asked === 1) return r.abort();
+    if (asked < 4) return r.fulfill({ json: { done: 0, total: 0, run: id } });
+    return r.continue();
+  });
+  await pg.click(".btn-go");
+  await pg.waitForSelector(".done");
+  same([installs, asked, (await pg.$$(".dialog")).length], [1, 4, 0], "installs, questions, errors");
+  has(await text(pg, ".done"), "5 Mods", "result");
+});
+
+check("the page is loaded again during an install", { game: "7dtd" }, async ({ pg, app }) => {
+  let asked = 0, body = { installed: [{ name: "A" }] }, status = 200;
+  await pg.route(/api\/progress/, (r) => {
+    const p = { done: 2 ** 30, total: 2 ** 32, run: "x" };
+    if (asked >= 3) p.run = "";
+    if (r.request().url().includes("run=x") && ++asked >= 3) { p.run = ""; p.answer = { status, body }; }
+    return r.fulfill({ json: p });
+  });
+  await pg.goto(app.url);
+  await pg.waitForFunction(() => document.querySelector(".progress b")?.textContent);
+  has(await text(pg, "#overlay"), "Die Installation läuft noch", "message");
+  await pg.waitForSelector("#content .list");
+  has(await text(pg, ".toast"), "1 Mod ist installiert", "message at the end");
+  asked = 0; status = 409; body = { error: "in_use" };
+  await pg.goto(app.url);
+  await pg.waitForSelector(".dialog");
+  has(await text(pg, ".dialog"), "gerade in Benutzung", "error of the install");
+});
+
 check("a slow answer of another game is dropped", {}, async ({ pg }) => {
   await pg.route(/api\/(scan|installed)\?game=7dtd/, async (r) => { const resp = await r.fetch(); await sleep(700); await r.fulfill({ response: resp }).catch(() => {}); });
   await pg.click('[data-action=pick-game][data-game="7dtd"]');
@@ -485,6 +521,26 @@ check("undo tells where newer changes are", { game: "7dtd" }, async ({ pg }) => 
   await sleep(300);
   const t = await text(pg, ".dialog");
   has(t, "Rückgängig gemacht", "title"); has(t, "/spiel/AnyInstall-Backup/geaendert", "folder");
+});
+
+check("trying to undo again means the same change", { game: "7dtd" }, async ({ pg }) => {
+  const ids = [];
+  await pg.route(/api\/undo/, (r) => {
+    ids.push(JSON.parse(r.request().postData()).id);
+    return ids.length === 1 ? r.fulfill({ status: 500, json: { error: "in_use" } }) : r.fulfill({ json: { ok: true } });
+  });
+  await pg.route(/api\/installed/, async (r) => {
+    const j = await (await r.fetch()).json();
+    j.last = { id: ids.length ? "before" : "newest", action: "install", mods: ["HUD"] };
+    await r.fulfill({ json: j });
+  });
+  await tab(pg, "mine");
+  await pg.click("[data-action=undo]");
+  await pg.waitForSelector("[data-action=dialog-retry]");
+  await sleep(300);
+  await pg.click("[data-action=dialog-retry]");
+  await sleep(300);
+  same(ids, ["newest", "newest"], "undone");
 });
 
 check("the address without the key shows one clear message", { bare: true }, async ({ pg }) => {

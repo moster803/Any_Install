@@ -67,7 +67,9 @@ func (m *Manager) UndoLast() (*Record, error) {
 // of a second Any Install, and is quick if there is nothing to do.
 //
 // If a file is in use it returns the error; the change then stays in the
-// history, and the next Recover or UndoLast finishes it.
+// history, and the next Recover or UndoLast finishes it. There is no error
+// when only an undo cannot be finished, or when the game is somewhere else
+// now: that may never work, and must not stop everything else for good.
 func (m *Manager) Recover() error {
 	var failed error
 	for _, r := range m.History() {
@@ -78,7 +80,7 @@ func (m *Manager) Recover() error {
 		}
 		u := undoing{m: m, r: &r, wait: newPatience()}
 		if err := u.run(false); err != nil {
-			if !errors.Is(err, errLocked) {
+			if !errors.Is(err, errLocked) && !errors.Is(err, ErrOutside) && !r.halfUndone {
 				failed = err
 			}
 			break
@@ -134,26 +136,45 @@ func (u *undoing) run(wait bool) error {
 		}
 	}
 
+	again := u.restored()
 	var firstErr error
 	var failed []string
 	for i := len(u.r.Entries) - 1; i >= 0; i-- {
 		e := u.r.Entries[i]
 		// An earlier step at the same place has to wait for this one.
-		if done[i] || related(e.Dst, failed) {
+		if done[i] || again[i] || related(e.Dst, failed) {
 			continue
 		}
 		if err := u.entry(e); err != nil {
 			failed = append(failed, e.Dst)
-			if firstErr == nil {
-				firstErr = err
+			if firstErr == nil || errors.Is(firstErr, ErrOutside) {
+				firstErr = err // one that may go away is more useful
 			}
 			continue
 		}
 		if u.log != nil {
 			fmt.Fprintln(u.log, i)
+			_ = u.log.Sync() // see Tx.backup
 		}
 	}
 	return firstErr
+}
+
+// restored finds steps that must not be taken back once more after a power
+// cut has spoiled the list of finished ones: a new file was put where an
+// older step had moved the old one away, and that one is back already.
+func (u *undoing) restored() map[int]bool {
+	out, back := map[int]bool{}, map[string]bool{}
+	for i, e := range u.r.Entries {
+		switch {
+		case e.CreatedDir:
+		case e.Backup == "":
+			out[i] = back[e.Dst]
+		case !exists(filepath.Join(u.m.dir(u.r.ID), filepath.FromSlash(e.Backup))):
+			back[e.Dst] = true
+		}
+	}
+	return out
 }
 
 func related(p string, list []string) bool {
@@ -288,6 +309,16 @@ func (u *undoing) asidePath(dst, p string) (string, error) {
 }
 
 func (u *undoing) bin() string { return filepath.Join(u.m.Root, binFolder, u.r.ID) }
+
+// SavedTo returns the folder with the files that were changed or added
+// after the change with this id, which is undone by now, or "".
+func (m *Manager) SavedTo(id string) string {
+	u := undoing{m: m, r: &Record{ID: id}}
+	if id == "" || !exists(u.bin()) {
+		return ""
+	}
+	return u.bin()
+}
 
 // switchBack moves mods of this change that were switched on or off since
 // then back to where the change left them.

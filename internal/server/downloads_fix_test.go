@@ -44,7 +44,7 @@ func TestPanicInALibraryIsABrokenDownload(t *testing.T) {
 	if a := s.analyze(g, sourceOf(t, p)); a.err != "broken" || len(a.found) != 0 {
 		t.Fatalf("%+v", a)
 	}
-	if _, err := s.findMod(g, p, "A"); errorCode(err) != "broken" {
+	if _, err := s.findMod(g, p, "A", map[string]analysis{}); errorCode(err) != "broken" {
 		t.Errorf("install: %v", err)
 	}
 	g.panic = false
