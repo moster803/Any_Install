@@ -16,12 +16,13 @@ on:
 permissions:
   contents: read
 
+# The actions are pinned to a commit, because tags can be moved.
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
       - name: Vet
@@ -34,28 +35,44 @@ jobs:
   test-windows:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
       - name: Test
         run: go test ./...
+      - name: Build the program
+        shell: bash
+        run: scripts/build.sh v0.0.0-ci
+      # Installs, updates, switches off and undoes mods with the finished
+      # AnyInstall.exe, also with locked files and a running game.
+      - name: Try the program
+        shell: pwsh
+        timeout-minutes: 15
+        run: scripts/windows-test.ps1 -Exe dist\AnyInstall.exe
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: always()
+        with:
+          name: windows-screenshots
+          path: shots/*
+          if-no-files-found: ignore
 
   build:
     needs: [test, test-windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
-    # One build job at a time, so two runs can never publish the same
-    # version: the second one sees the first one's tag and stops.
+    # Only one build job at a time can publish, so two runs never publish the
+    # same version: the second one sees the first one's tag and stops. Other
+    # branches publish nothing and do not have to wait.
     concurrency:
-      group: build-and-release
+      group: build-${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch') && 'and-release' || github.run_id }}
       cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version-file: go.mod
       # Which version to publish, if any:
@@ -105,7 +122,7 @@ jobs:
         env:
           VERSION: ${{ steps.rel.outputs.version }}
         run: scripts/build.sh "${VERSION:-$(git describe --tags --always)}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: AnyInstall
           path: dist/*
@@ -113,7 +130,7 @@ jobs:
       # sees a release with missing downloads.
       - name: Release
         if: steps.rel.outputs.version != ''
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           tag_name: ${{ steps.rel.outputs.version }}
           target_commitish: ${{ github.sha }}

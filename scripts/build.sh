@@ -16,4 +16,6 @@ LDFLAGS="-s -w -X main.version=$VERSION"
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS -H=windowsgui" -o dist/AnyInstall.exe .
 rm -f rsrc_windows_*.syso
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags "$LDFLAGS" -o dist/AnyInstall-linux-x86_64 .
+# Checksums, so that everyone can compare a download with the original.
+(cd dist && sha256sum AnyInstall.exe AnyInstall-linux-x86_64 > SHA256SUMS.txt && cat SHA256SUMS.txt)
 ls -l dist
