@@ -16,6 +16,7 @@ import (
 	"github.com/moster803/Any_Install/internal/archive"
 	"github.com/moster803/Any_Install/internal/install"
 	"github.com/moster803/Any_Install/internal/steam"
+	"github.com/moster803/Any_Install/internal/sys"
 )
 
 // Note is a message for the user. The text is looked up in the user
@@ -24,6 +25,8 @@ type Note struct {
 	Code   string            `json:"code"`
 	Level  string            `json:"level"` // "info", "warn" or "error"
 	Params map[string]string `json:"params,omitempty"`
+	// Untick: the mod is offered, but the user has to tick it.
+	Untick bool `json:"-"`
 }
 
 func note(level, code string, kv ...string) Note {
@@ -53,7 +56,14 @@ type Found struct {
 	Notes       []Note   `json:"notes,omitempty"`       // hints that only depend on the download
 	// Unsure means the download may as well be for another game, so it is
 	// offered but not ticked.
-	Unsure bool     `json:"unsure,omitempty"`
+	Unsure bool `json:"unsure,omitempty"`
+	// Variant is the label of one of several alternatives in the same
+	// download, for example "Option A - Large".
+	Variant string `json:"variant,omitempty"`
+	// Group joins alternatives of which only one may be installed at a
+	// time. Mods with the same ModID are alternatives in any case, so it is
+	// only needed for alternatives with different ids.
+	Group  string   `json:"group,omitempty"`
 	Folder string   `json:"-"` // suggested folder or file name
 	Parts  []string `json:"-"` // game specific details for planning
 }
@@ -163,6 +173,19 @@ func ByID(id string) Game {
 // Manager returns the backup manager for a location.
 func Manager(loc Location) *install.Manager {
 	return &install.Manager{Root: loc.Backup, Allowed: loc.Allowed, Keep: 10}
+}
+
+// Running reports whether the game is running. Its files must not be
+// changed then: Windows locks them, and a half finished change breaks mods.
+func Running(g Game, loc Location) bool {
+	q := sys.Query{Names: g.Processes()}
+	if loc.GameDir != "" {
+		q.Dirs = append(q.Dirs, loc.GameDir)
+	}
+	if x, ok := g.(interface{ ProcessQuery(Location) sys.Query }); ok {
+		q = x.ProcessQuery(loc)
+	}
+	return sys.GameRunning(q)
 }
 
 // ---------- shared helpers ----------

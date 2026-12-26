@@ -300,21 +300,7 @@ func (g *Generic) SetEnabled(loc Location, it Installed, on bool) error {
 			moves = append(moves, [2]string{p, target})
 		}
 	}
-	return moveAll(moves)
-}
-
-// moveAll moves all files of a mod, or none: when one move fails, the
-// ones done so far are moved back, so a mod is never half switched off.
-func moveAll(moves [][2]string) error {
-	for i, mv := range moves {
-		if err := install.Move(mv[0], mv[1]); err != nil {
-			for j := i - 1; j >= 0; j-- {
-				_ = install.Move(moves[j][1], moves[j][0])
-			}
-			return err
-		}
-	}
-	return nil
+	return Manager(loc).MoveAll(moves)
 }
 
 func (g *Generic) CanLaunch(Location) bool { return true }
@@ -402,7 +388,7 @@ func setTracked(loc Location, id string, on bool) error {
 				moves = append(moves, [2]string{from, to})
 			}
 		}
-		return moveAll(moves)
+		return Manager(loc).MoveAll(moves)
 	}
 	return errUnsupported
 }

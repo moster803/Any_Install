@@ -39,6 +39,23 @@ func (m *Manager) SetVersion(modID, version string) error {
 	return os.WriteFile(m.metaPath(), b, 0o644)
 }
 
+// SetVersion remembers the version of a mod as part of the transaction, so
+// that undoing it also brings back the old number.
+func (tx *Tx) SetVersion(modID, version string) error {
+	v := tx.m.versions()
+	id := strings.ToLower(modID)
+	if v[id] == version {
+		return nil
+	}
+	if version == "" {
+		delete(v, id)
+	} else {
+		v[id] = version
+	}
+	b, _ := json.MarshalIndent(v, "", "  ")
+	return tx.WriteFile(tx.m.metaPath(), b)
+}
+
 // TrackedMod is a mod whose files are spread over the game folder (for
 // example a Cyberpunk 2077 mod with files in archive/ and r6/). Its file
 // list is kept so it can be shown, switched off and removed as one.

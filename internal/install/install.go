@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -44,6 +45,40 @@ type Op struct {
 	Kind OpKind
 	Src  string
 	Dst  string
+	// Keep names files whose installed copy survives, so an update does not
+	// reset the player's settings. A pattern without "/" matches the file
+	// name at any depth ("config.json", "*.cfg"), "config/" matches
+	// everything below that folder, and any other pattern matches the whole
+	// path below Dst. Upper and lower case do not matter.
+	//
+	// ReplaceDir takes over a matching old file only if the download does
+	// not bring a file at the same place. MergeDir and PutFile leave a
+	// matching file that is already there as it is.
+	Keep []string
+}
+
+// Kept reports whether rel (a path below Op.Dst with "/") matches one of
+// the Keep patterns.
+func Kept(patterns []string, rel string) bool {
+	rel = strings.ToLower(filepath.ToSlash(rel))
+	for _, p := range patterns {
+		p = strings.ToLower(p)
+		switch {
+		case strings.HasSuffix(p, "/"):
+			if strings.HasPrefix(rel, p) {
+				return true
+			}
+		case strings.Contains(p, "/"):
+			if ok, _ := path.Match(p, rel); ok {
+				return true
+			}
+		default:
+			if ok, _ := path.Match(p, path.Base(rel)); ok {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Plan is everything needed to install one mod.
@@ -257,6 +292,9 @@ func (tx *Tx) apply(src archive.Source, op Op) error {
 				return err
 			}
 		}
+		if err := carryOver(op, st); err != nil {
+			return err
+		}
 		return tx.place(st, op.Dst)
 
 	case PutFile:
@@ -269,6 +307,9 @@ func (tx *Tx) apply(src archive.Source, op Op) error {
 		}
 		if info, err := os.Stat(st); err != nil || info.IsDir() {
 			return fmt.Errorf("file %s not found in download", op.Src)
+		}
+		if _, err := os.Lstat(op.Dst); err == nil && Kept(op.Keep, filepath.Base(op.Dst)) {
+			return nil
 		}
 		return tx.place(st, op.Dst)
 
@@ -305,6 +346,9 @@ func (tx *Tx) apply(src archive.Source, op Op) error {
 		}
 		for _, f := range files {
 			rel, _ := filepath.Rel(st, f)
+			if _, err := os.Lstat(filepath.Join(op.Dst, rel)); err == nil && Kept(op.Keep, rel) {
+				continue
+			}
 			if err := tx.place(f, filepath.Join(op.Dst, rel)); err != nil {
 				return err
 			}
@@ -312,6 +356,34 @@ func (tx *Tx) apply(src archive.Source, op Op) error {
 		return nil
 	}
 	return fmt.Errorf("unknown operation %q", op.Kind)
+}
+
+// carryOver copies the files of the installed folder that op.Keep names
+// into the staged new folder, unless the download brings its own.
+func carryOver(op Op, staged string) error {
+	if len(op.Keep) == 0 {
+		return nil
+	}
+	return filepath.WalkDir(op.Dst, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			if p == op.Dst {
+				return nil // nothing installed yet
+			}
+			return err
+		}
+		rel, _ := filepath.Rel(op.Dst, p)
+		if d.IsDir() || !Kept(op.Keep, rel) {
+			return nil
+		}
+		to := filepath.Join(staged, rel)
+		if _, err := os.Lstat(to); err == nil {
+			return nil
+		}
+		if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
+			return err
+		}
+		return archive.CopyFile(p, to)
+	})
 }
 
 // WriteFile writes data to dst as part of the transaction: undo brings
@@ -465,7 +537,22 @@ func Move(src, dst string) error {
 		return err
 	}
 	if _, err := os.Lstat(dst); err == nil {
-		return fmt.Errorf("%s already exists", dst)
+		return fmt.Errorf("%s: %w", dst, fs.ErrExist)
 	}
 	return move(src, dst)
+}
+
+// MoveAll switches a mod on or off: it moves all pairs {from, to} or none.
+// When one move fails, the ones done so far are moved back, so a mod is
+// never half switched off.
+func (m *Manager) MoveAll(moves [][2]string) error {
+	for i, mv := range moves {
+		if err := Move(mv[0], mv[1]); err != nil {
+			for j := i - 1; j >= 0; j-- {
+				_ = Move(moves[j][1], moves[j][0])
+			}
+			return err
+		}
+	}
+	return nil
 }

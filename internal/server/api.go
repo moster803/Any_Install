@@ -229,6 +229,13 @@ type modView struct {
 	MCVersion        string       `json:"mcVersion,omitempty"`
 	MCLabel          string       `json:"mcLabel,omitempty"`
 	HasCode          bool         `json:"hasCode,omitempty"`
+	// Reinstall: the same version is installed already and can be
+	// installed once more. Never ticked by itself.
+	Reinstall bool `json:"reinstall,omitempty"`
+	// Variant names an alternative inside the download. Of all mods with
+	// the same Group only one can be ticked.
+	Variant string `json:"variant,omitempty"`
+	Group   string `json:"group,omitempty"`
 }
 
 type itemView struct {
@@ -420,7 +427,7 @@ func dedupe(items []itemView) []itemView {
 			}
 		}
 	}
-	var out []itemView
+	out := []itemView{} // never nil: the interface expects a list
 	for i, it := range items {
 		var keep []modView
 		for j, m := range it.Mods {
@@ -482,7 +489,7 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
-	if sys.Running(g.Processes()) {
+	if games.Running(g, loc) {
 		fail(w, http.StatusConflict, "game_running", nil, "game", g.Name())
 		return
 	}
@@ -674,7 +681,7 @@ func (s *Server) handleRemove(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
-	if sys.Running(g.Processes()) {
+	if games.Running(g, loc) {
 		fail(w, http.StatusConflict, "game_running", nil, "game", g.Name())
 		return
 	}
@@ -767,7 +774,7 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
-	if sys.Running(g.Processes()) {
+	if games.Running(g, loc) {
 		fail(w, http.StatusConflict, "game_running", nil, "game", g.Name())
 		return
 	}
