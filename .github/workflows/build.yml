@@ -50,6 +50,14 @@ jobs:
         shell: pwsh
         timeout-minutes: 15
         run: scripts/windows-test.ps1 -Exe dist\AnyInstall.exe
+      - name: Try the interface in Microsoft Edge
+        if: ${{ !cancelled() }}
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          npm install --silent --no-save --prefix "$RUNNER_TEMP/pw" playwright-core@1.66.1
+          mkdir -p shots
+          NODE_PATH="$RUNNER_TEMP/pw/node_modules" BROWSER=msedge SHOTS="$PWD/shots" node scripts/ui-check.mjs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:

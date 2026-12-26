@@ -102,6 +102,32 @@ function Same([string]$what, [string]$a, [string]$b) {
     Check $what ($a -eq $b) ($d -join " | ")
 }
 
+# The windows of a program. Dialogs with a hidden owner and a second window
+# of the same program are missing in Get-Process.
+Add-Type @"
+using System; using System.Collections.Generic; using System.Runtime.InteropServices; using System.Text;
+public static class Win {
+    delegate bool EnumProc(IntPtr h, IntPtr p);
+    [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc f, IntPtr p);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+    [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+    public static List<KeyValuePair<IntPtr, string>> Of(int[] pids) {
+        var list = new List<KeyValuePair<IntPtr, string>>();
+        EnumWindows((h, p) => {
+            uint pid; GetWindowThreadProcessId(h, out pid);
+            var s = new StringBuilder(300); GetWindowText(h, s, 300);
+            if (IsWindowVisible(h) && s.Length > 0 && Array.IndexOf(pids, (int)pid) >= 0) list.Add(new KeyValuePair<IntPtr, string>(h, s.ToString()));
+            return true;
+        }, IntPtr.Zero);
+        return list;
+    }
+    public static void Close(IntPtr h) { PostMessage(h, 0x10, IntPtr.Zero, IntPtr.Zero); }
+}
+"@
+function Windows([string]$program) { @([Win]::Of([int[]]@(Get-Process $program -ErrorAction SilentlyContinue | ForEach-Object Id))) }
+
 # ---------- the interface without a window ----------
 
 Section "Start and find the games"
@@ -165,13 +191,13 @@ Same "undo in two attempts brings everything back" $before (Snapshot @($home7d, 
 
 Section "The folder window"
 $job = Start-Job { param($u, $t) (Invoke-WebRequest -Method POST -Uri $u -Headers @{ "X-Token" = $t } -Body '{"pick":true,"title":"Ordner für Mods wählen"}' -ContentType "application/json" -SkipHttpErrorCheck).Content } -ArgumentList "$script:base/api/folders", $script:token
-$deadline = (Get-Date).AddSeconds(40); $dialog = $null
-while (-not $dialog -and $job.State -ne "Completed" -and (Get-Date) -lt $deadline) {
+$deadline = (Get-Date).AddSeconds(40); $dialog = @()
+while (-not $dialog.Count -and $job.State -ne "Completed" -and (Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 300
-    $dialog = Get-Process powershell -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle } | Select-Object -First 1
+    $dialog = Windows powershell
 }
-Check "it appears" ($null -ne $dialog)
-if ($dialog) { Write-Host "  title: $($dialog.MainWindowTitle)"; $null = $dialog.CloseMainWindow() }
+Check "it appears" ($dialog.Count -gt 0)
+foreach ($d in $dialog) { Write-Host "  title: $($d.Value)"; [Win]::Close($d.Key) }
 $answer = $job | Wait-Job -Timeout 30 | Receive-Job
 Check "closing it is no error" ("$answer" -match '"cancelled"') "$answer"
 $r = Api POST "/api/folders" @{ add = "`"$world`"" }
@@ -298,8 +324,8 @@ $p = Start-App
 Start-Sleep 12
 $edge = @(Get-CimInstance Win32_Process -Filter "Name='msedge.exe'" | Where-Object { $_.CommandLine -match "--app=http://127.0.0.1" })
 Check "Edge opened the app window" ($edge.Count -gt 0)
-$win = @(Get-Process msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -like "*Any Install*" })
-Check "its title is 'Any Install'" ($win.Count -gt 0) ((Get-Process msedge -ErrorAction SilentlyContinue | ForEach-Object MainWindowTitle | Where-Object { $_ }) -join ", ")
+$win = Windows msedge
+Check "its title is 'Any Install'" ($win.Count -eq 1 -and $win[0].Value -like "*Any Install*") ($win.Value -join ", ")
 Check "the program keeps running" (-not $p.HasExited)
 try {
     Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -307,6 +333,7 @@ try {
     $bmp = [Drawing.Bitmap]::new($b.Width, $b.Height); $gr = [Drawing.Graphics]::FromImage($bmp); $gr.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
     New-Item -ItemType Directory -Force shots | Out-Null
     $bmp.Save((Join-Path (Get-Location) "shots\desktop.jpg"), [Drawing.Imaging.ImageFormat]::Jpeg)
+    Write-Host "SHOT $([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path (Get-Location) 'shots\desktop.jpg'))))"
     Write-Host "  screen: $($b.Width) x $($b.Height)"
 } catch { Write-Host "  no screenshot: $_" }
 
@@ -318,10 +345,12 @@ Check "the first one keeps running" (-not $p.HasExited)
 # Close the window while a big install runs.
 $job = Start-Job { param($u, $t, $b) try { (Invoke-WebRequest -Method POST -Uri $u -Headers @{ "X-Token" = $t } -Body ([Text.Encoding]::UTF8.GetBytes($b)) -ContentType "application/json" -SkipHttpErrorCheck).StatusCode } catch { "cut off" } } -ArgumentList "$script:base/api/install", $script:token, $body
 Start-Sleep -Milliseconds 600
-Get-Process msedge -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { $null = $_.CloseMainWindow() }
+$win = Windows msedge
+Write-Host "  windows: $($win.Value -join ', ')"
+$win | ForEach-Object { [Win]::Close($_.Key) }
 $code = $job | Wait-Job | Receive-Job
 Check "closing the window does not stop an install" ("$code" -eq "200") "$code"
-Check "afterwards the program ends by itself" ($p.WaitForExit(60000))
+Check "afterwards the program ends by itself" ($p.WaitForExit(60000)) ((Windows msedge).Value -join ", ")
 Check "all big mods are there" (@(Get-ChildItem "$mods7d\Riese*").Count -eq 3)
 
 Section "Log"

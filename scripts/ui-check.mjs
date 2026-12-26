@@ -1,6 +1,7 @@
 // Checks the user interface in a real browser, with the demo world.
 // Needs Go, Node and Playwright with Chromium:  node scripts/ui-check.mjs
-// SHOTS=folder also saves pictures of the main views.
+// SHOTS=folder also saves pictures of the main views. BROWSER=msedge uses
+// the installed Microsoft Edge instead of Chromium.
 import { execFileSync, spawn } from "node:child_process";
 import { createRequire } from "node:module";
 import fs from "node:fs";
@@ -8,7 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-const { chromium } = createRequire(import.meta.url)("playwright");
+const require = createRequire(import.meta.url);
+const { chromium } = (() => { try { return require("playwright"); } catch { return require("playwright-core"); } })();
 const repo = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "anyinstall-ui-"));
 const shots = process.env.SHOTS;
@@ -32,7 +34,7 @@ async function startApp() {
   return { url, root: path.join(home, "AnyInstall-Demo"), stop: () => p.kill() };
 }
 
-const browser = await chromium.launch();
+const browser = await chromium.launch({ channel: process.env.BROWSER || undefined });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const checks = [];
 const check = (name, opts, fn) => checks.push({ name, opts, fn });
