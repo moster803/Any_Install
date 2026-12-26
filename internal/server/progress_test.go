@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/moster803/Any_Install/internal/archive"
+	"github.com/moster803/Any_Install/internal/games"
 )
 
 // A pack that does not fit on the drive is refused before anything is
@@ -159,6 +160,48 @@ func TestAnswerIsKept(t *testing.T) {
 	}
 	if st := ask("two"); st.Answer != nil {
 		t.Error("answer of another install")
+	}
+	// The browser sends the order once more: nothing is installed again.
+	_, loc, _ := s.gameFor("7dtd")
+	before := len(games.Manager(loc).History())
+	req, _ = http.NewRequest("POST", base+"/api/install", bytes.NewReader(b))
+	req.Header.Set("X-Token", s.Token)
+	req.Header.Set("X-Run", "one")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var again struct{ Installed []struct{ Name string } }
+	json.NewDecoder(resp.Body).Decode(&again)
+	if resp.StatusCode != 200 || len(again.Installed) != 1 || len(games.Manager(loc).History()) != before || before != 1 {
+		t.Errorf("sent again: %d %+v, %d changes", resp.StatusCode, again, before)
+	}
+}
+
+// Two windows install something, one after the other.
+func TestTwoInstallsAtOnce(t *testing.T) {
+	s, base, _ := testServer(t)
+	p := &s.progress
+	one, _ := p.begin("one")
+	p.begin("two")
+	ask := func(q string) string {
+		var out struct {
+			Run    string
+			Answer *struct{ Status int }
+		}
+		call(t, s, "GET", base+"/api/progress"+q, nil, &out)
+		if out.Answer != nil {
+			return fmt.Sprint(out.Answer.Status)
+		}
+		return out.Run
+	}
+	if a, b, c, d := ask(""), ask("?run=one"), ask("?run=two"), ask("?run=x"); a != "one" || b != "one" || c != "two" || d != "" {
+		t.Errorf("both open: %q %q %q %q", a, b, c, d)
+	}
+	p.end(one, 200, []byte("{}"))
+	if a, b, c := ask(""), ask("?run=one"), ask("?run=two"); a != "two" || b != "200" || c != "two" {
+		t.Errorf("one ended: %q %q %q", a, b, c)
 	}
 }
 

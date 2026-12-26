@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 
@@ -18,17 +19,55 @@ import (
 // have more than ten gigabytes, and nobody waits minutes for a spinner.
 type progress struct {
 	mu           sync.Mutex
-	start, total int64  // bytes, total is 0 when nothing is installed
-	run          string // id of the running install, chosen by the page
-	last         answer // of the install before
+	start, total int64         // bytes, total is 0 when nothing is installed
+	runs         []*installRun // the latest ones, oldest first
 }
 
-// answer is what an install told the page that started it. Standby cuts
-// that connection, and then the page asks for it again.
-type answer struct {
-	run    string
+// installRun is an install and what it told the page that started it.
+// Standby cuts that connection, and then the page asks for it again.
+type installRun struct {
+	id     string          // chosen by the page
+	ended  chan struct{}   // closed when the answer is there
 	Status int             `json:"status"`
 	Body   json.RawMessage `json:"body"`
+}
+
+func (r *installRun) running() bool { return r.Status == 0 }
+
+// begin remembers a new install. known is true if this id was there before:
+// a browser may send an order again when the connection breaks.
+func (p *progress) begin(id string) (r *installRun, known bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if r := p.find(id); r != nil {
+		return r, true
+	}
+	r = &installRun{id: id, ended: make(chan struct{})}
+	p.runs = append(p.runs, r)
+	if len(p.runs) > 10 && !p.runs[0].running() {
+		p.runs = p.runs[1:]
+	}
+	return r, false
+}
+
+func (p *progress) end(r *installRun, status int, body []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !json.Valid(body) {
+		status, body = http.StatusInternalServerError, []byte(`{"error":"failed"}`)
+	}
+	r.Status, r.Body = status, body
+	close(r.ended)
+}
+
+// find returns the install with this id, or nil. The caller holds mu.
+func (p *progress) find(id string) *installRun {
+	for _, r := range p.runs {
+		if r.id == id {
+			return r
+		}
+	}
+	return nil
 }
 
 // answerWriter keeps a copy of an answer.
@@ -53,20 +92,21 @@ func (w *answerWriter) Write(b []byte) (int, error) {
 func (s *Server) remembered(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		defer sys.KeepAwake()()
-		run := r.Header.Get("X-Run")
-		p := &s.progress
-		p.mu.Lock()
-		p.run = run
-		p.mu.Unlock()
+		id := r.Header.Get("X-Run")
+		if id == "" {
+			h(w, r)
+			return
+		}
+		run, known := s.progress.begin(id)
+		if known {
+			<-run.ended
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(run.Status)
+			_, _ = w.Write(run.Body)
+			return
+		}
 		a := &answerWriter{ResponseWriter: w, status: http.StatusOK}
-		defer func() {
-			p.mu.Lock()
-			defer p.mu.Unlock()
-			if p.run == run {
-				p.run = ""
-			}
-			p.last = answer{run, a.status, a.body.Bytes()}
-		}()
+		defer func() { s.progress.end(run, a.status, a.body.Bytes()) }()
 		h(a, r)
 	}
 }
@@ -77,14 +117,24 @@ func (p *progress) set(total int64) {
 	p.start, p.total = archive.Unpacked.Load(), total
 }
 
-// handleProgress does not wait for opMu, which the install holds.
+// handleProgress does not wait for opMu, which the install holds. It tells
+// about the install the page asks for, or else about the running one.
 func (s *Server) handleProgress(w http.ResponseWriter, r *http.Request) {
 	p := &s.progress
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	resp := map[string]any{"done": min(archive.Unpacked.Load()-p.start, p.total), "total": p.total, "run": p.run}
-	if run := r.URL.Query().Get("run"); run != "" && run == p.last.run && json.Valid(p.last.Body) {
-		resp["answer"] = p.last
+	resp := map[string]any{"done": min(archive.Unpacked.Load()-p.start, p.total), "total": p.total, "run": ""}
+	run := p.find(r.URL.Query().Get("run"))
+	if run == nil && !r.URL.Query().Has("run") {
+		// One after the other, so the oldest is the one that runs.
+		if i := slices.IndexFunc(p.runs, (*installRun).running); i >= 0 {
+			run = p.runs[i]
+		}
+	}
+	if run != nil && run.running() {
+		resp["run"] = run.id
+	} else if run != nil {
+		resp["answer"] = run
 	}
 	writeJSON(w, resp)
 }

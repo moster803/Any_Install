@@ -112,3 +112,57 @@ func TestInstallKeepsNewListOfIni(t *testing.T) {
 	}
 	want(t, ini, "[Items]\nadd = gun\n[View]\nzoom = 7\n")
 }
+
+// The same with a mod that is a folder, into which files are put one by one.
+func TestUndoAfterPowerCutKeepsFolder(t *testing.T) {
+	m, game := gameManager(t)
+	sky := filepath.Join(game, "~mods", "Sky")
+	write(filepath.Join(sky, "Sky.pak"), "old")
+	change(t, m, "Sky", map[string]string{"Sky.pak": "new"},
+		Op{Kind: Remove, Dst: sky}, Op{Kind: PutFile, Src: "Sky.pak", Dst: filepath.Join(sky, "Sky.pak")})
+	r := m.History()[0]
+	u := undoing{m: m, r: &r, wait: newPatience()}
+	if err := u.run(true); err != nil { // everything but finish
+		t.Fatal(err)
+	}
+	want(t, filepath.Join(sky, "Sky.pak"), "old")
+	if err := os.WriteFile(filepath.Join(m.dir(r.ID), undoneFile), []byte{0, 0, 0}, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Recover(); err != nil {
+		t.Fatal(err)
+	}
+	want(t, filepath.Join(sky, "Sky.pak"), "old")
+	if len(m.History()) != 0 {
+		t.Error("the undone change is still in the history")
+	}
+}
+
+// One mod cannot be put back yet. The other one is old again, and what the
+// player switches from then on stays.
+func TestSwitchAfterHalfUndo(t *testing.T) {
+	m, game := gameManager(t)
+	a, b, off := filepath.Join(game, "Mods", "A"), filepath.Join(game, "Mods", "B"), filepath.Join(game, "Off", "B")
+	write(filepath.Join(a, "f"), "A old")
+	write(filepath.Join(b, "f"), "B old")
+	change(t, m, "A+B", map[string]string{"A/f": "A new", "B/f": "B new"},
+		Op{Kind: ReplaceDir, Src: "A", Dst: a}, Op{Kind: ReplaceDir, Src: "B", Dst: b})
+	unlock := failRename(t, errors.New("in use"), func(src, _ string) bool { return src == a })
+	if _, err := m.UndoLast(); err == nil {
+		t.Fatal("undo should fail while A is in use")
+	}
+	if err := m.MoveAll([][2]string{{b, off}}); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := m.Recover(); err != nil {
+			t.Fatal(err)
+		}
+		want(t, filepath.Join(off, "f"), "B old")
+		unlock() // the second time it works
+	}
+	want(t, filepath.Join(a, "f"), "A old")
+	if len(m.History()) != 0 {
+		t.Error("the undone change is still in the history")
+	}
+}

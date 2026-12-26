@@ -125,7 +125,7 @@ func (u *undoing) run(wait bool) error {
 	u.cleared = map[string]bool{}
 	u.changed = map[string]bool{}
 	if !u.own {
-		if err := u.switchBack(); err != nil {
+		if err := u.switchBack(done); err != nil {
 			return err
 		}
 		// All before the first step, because the steps change what is there.
@@ -162,16 +162,18 @@ func (u *undoing) run(wait bool) error {
 
 // restored finds steps that must not be taken back once more after a power
 // cut has spoiled the list of finished ones: a new file was put where an
-// older step had moved the old one away, and that one is back already.
+// older step had moved the old one (or its folder) away, and that one is
+// back already.
 func (u *undoing) restored() map[int]bool {
-	out, back := map[int]bool{}, map[string]bool{}
+	out := map[int]bool{}
+	var back []string
 	for i, e := range u.r.Entries {
 		switch {
 		case e.CreatedDir:
 		case e.Backup == "":
-			out[i] = back[e.Dst]
+			out[i] = related(e.Dst, back)
 		case !exists(filepath.Join(u.m.dir(u.r.ID), filepath.FromSlash(e.Backup))):
-			back[e.Dst] = true
+			back = append(back, e.Dst)
 		}
 	}
 	return out
@@ -322,11 +324,14 @@ func (m *Manager) SavedTo(id string) string {
 
 // switchBack moves mods of this change that were switched on or off since
 // then back to where the change left them.
-func (u *undoing) switchBack() error {
+//
+// Steps in done were taken back earlier. What the player switched since
+// then stays.
+func (u *undoing) switchBack(done map[int]bool) error {
 	groups := u.m.readMoves(u.r.ID)
 	mine := make([]bool, len(groups))
-	for _, e := range u.r.Entries {
-		if e.CreatedDir || u.m.internal(e.Dst) {
+	for n, e := range u.r.Entries {
+		if done[n] || e.CreatedDir || u.m.internal(e.Dst) {
 			continue
 		}
 		places := []string{e.Dst} // where it was since then
