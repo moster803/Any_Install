@@ -4,14 +4,17 @@
 package install
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"time"
 
@@ -53,6 +56,10 @@ type Op struct {
 	// not bring a file at the same place. MergeDir and PutFile leave a
 	// matching file that is already there as it is.
 	Keep []string
+	// Prefer names settings (JSON) of a ReplaceDir whose installed copy wins
+	// even if the download brings its own, as long as it has all settings
+	// the new version knows.
+	Prefer []string
 }
 
 // Kept reports whether rel (a path below Op.Dst with "/") matches one of
@@ -414,7 +421,7 @@ func (tx *Tx) apply(src archive.Source, op Op) error {
 // carryOver copies the files of the installed folder that op.Keep names
 // into the staged new folder, unless the download brings its own.
 func carryOver(op Op, staged string) error {
-	if len(op.Keep) == 0 {
+	if len(op.Keep)+len(op.Prefer) == 0 {
 		return nil
 	}
 	return filepath.WalkDir(op.Dst, func(p string, d fs.DirEntry, err error) error {
@@ -425,11 +432,12 @@ func carryOver(op Op, staged string) error {
 			return err
 		}
 		rel, _ := filepath.Rel(op.Dst, p)
-		if d.IsDir() || !Kept(op.Keep, rel) {
+		prefer := Kept(op.Prefer, rel)
+		if d.IsDir() || !prefer && !Kept(op.Keep, rel) {
 			return nil
 		}
 		to := filepath.Join(staged, rel)
-		if _, err := os.Lstat(to); err == nil {
+		if _, err := os.Lstat(to); err == nil && !(prefer && sameSettings(p, to)) {
 			return nil
 		}
 		if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
@@ -437,6 +445,34 @@ func carryOver(op Op, staged string) error {
 		}
 		return archive.CopyFile(p, to)
 	})
+}
+
+// sameSettings reports whether an installed JSON file has all settings of
+// the new one, so that the new version can work with it.
+func sameSettings(have, fresh string) bool {
+	var v [2]any
+	for i, p := range []string{have, fresh} {
+		b, err := os.ReadFile(p)
+		if err != nil || json.Unmarshal(bytes.TrimPrefix(b, []byte("\xef\xbb\xbf")), &v[i]) != nil {
+			return false
+		}
+	}
+	return hasAll(v[0], v[1])
+}
+
+func hasAll(have, fresh any) bool {
+	f, ok := fresh.(map[string]any)
+	if !ok {
+		return reflect.TypeOf(have) == reflect.TypeOf(fresh)
+	}
+	h, ok := have.(map[string]any)
+	for k, x := range f {
+		y, there := h[k]
+		if !there || !hasAll(y, x) {
+			return false
+		}
+	}
+	return ok
 }
 
 // WriteFile writes data to dst as part of the transaction: undo brings

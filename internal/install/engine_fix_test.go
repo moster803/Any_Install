@@ -662,9 +662,59 @@ func TestShortLockIsWaitedFor(t *testing.T) {
 			t.Fatal("no error")
 		}
 	}
-	if d := time.Since(start); d > 2500*time.Millisecond {
+	if d := time.Since(start); d > patienceTime+time.Second {
 		t.Errorf("waited %v", d)
 	}
+}
+
+// A pack with many mods: each one is locked for a moment. Together that is
+// longer than the program waits for a single file.
+func TestManyShortLocks(t *testing.T) {
+	w := newPatience()
+	for i := 0; i < 12; i++ {
+		tries := 0
+		if err := w.try(func() error {
+			if tries++; tries < 4 {
+				return errInUse
+			}
+			return nil
+		}); err != nil {
+			t.Fatalf("file %d: %v", i, err)
+		}
+	}
+}
+
+// The change fails because a file stays locked. Taking it back must have
+// time to wait again.
+func TestRollbackWaitsAgain(t *testing.T) {
+	m, game := gameManager(t)
+	a, b := filepath.Join(game, "a.dll"), filepath.Join(game, "b.dll")
+	write(a, "old a")
+	write(b, "old b")
+	short := 0
+	failRename(t, errInUse, func(src, dst string) bool {
+		if src == b {
+			return true // for ever
+		}
+		if src == a && short > 0 { // the new a.dll is being scanned
+			short--
+			return true
+		}
+		return false
+	})
+	tx, _ := m.Begin("game", "install")
+	if err := tx.WriteFile(a, []byte("new a")); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.WriteFile(b, []byte("new b")); err == nil {
+		t.Fatal("b.dll is locked")
+	}
+	short = 2
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	want(t, a, "old a")
+	want(t, b, "old b")
 }
 
 // Finding 19: the game was moved to another Steam library.

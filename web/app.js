@@ -132,6 +132,10 @@
   // The notes of a mod. A note keeps the Minecraft version its mod asks
   // for, so that a button can set up Fabric for it.
   const notesOf = (m) => (m.notes || []).map((n) => ({ ...n, req: fabricReq(m) }));
+  // In the list of downloads: do not ask for a mod that is ticked there too.
+  const openNotes = (m) => notesOf(m).filter((n) => !listed().some((x) => S.sel.has(x.k) && (
+    n.code === "mc_needs_fabric_api" ? ["fabric-api", "fabric", "quilted_fabric_api"].includes(x.m.modId)
+      : n.code === "needs_er_loader" && x.m.kind === "loader")));
   function notesHTML(notes) {
     if (!notes || !notes.length) return "";
     const more = (n) => n.code === "mc_wrong_version" && n.req && !otherLauncher() && loaders(n.params?.loader).includes("fabric")
@@ -184,8 +188,9 @@
   async function rescan(silent) {
     if (!S.game) return false;
     const id = S.game, no = ++scanNo;
-    if (!silent) { S.scan = null; render(); }
+    if (!silent) S.scan = null;
     S.scanning = true;
+    if (!silent || !S.scan?.items.length) render(); // "nothing found" would be wrong while searching
     let scan, error;
     try { scan = await api("GET", "/api/scan?game=" + encodeURIComponent(id)); } catch (e) { error = e; }
     if (id !== S.game || no !== scanNo) return false;
@@ -337,17 +342,21 @@
           <div class="tile-info"><b>${esc(g.name)}</b><span class="pill muted">${esc(t("refused"))}</span>
           <small>${esc(t("note." + l.refused))}</small></div></div>`;
       }
+      const input = S.pathInput === g.id
+        ? `<p class="hint">${esc(t("err.no_picker"))}</p><div class="field"><input id="path-${esc(g.id)}" placeholder="${esc(t("path_prompt"))}" aria-label="${esc(t("path_prompt"))}" autocomplete="off" spellcheck="false">
+           <button class="btn" data-action="save-path" data-game="${esc(g.id)}">${esc(t("save"))}</button></div>` : "";
       if (l.found) {
+        // The game may have been found in a place the player does not use,
+        // like .minecraft of someone who plays with Prism Launcher.
         const custom = l.via === "custom"
-          ? `<small>${esc(t("via_custom"))} · <button class="link" data-action="reset-path" data-game="${esc(g.id)}">${esc(t("reset_path"))}</button></small>` : "";
+          ? `<small>${esc(t("via_custom"))} · <button class="link" data-action="reset-path" data-game="${esc(g.id)}">${esc(t("reset_path"))}</button></small>`
+          : !g.id.startsWith("steam-")
+            ? `<small><button class="link" data-action="choose-path" data-game="${esc(g.id)}">${esc(t("other_folder"))}</button></small>${input}` : "";
         return `<div class="tile ok ${S.game === g.id ? "sel" : ""}" data-name="${esc(g.name.toLowerCase())}"${shown(g) ? "" : " hidden"}>
           <button class="tile-hit" data-action="pick-game" data-game="${esc(g.id)}" aria-label="${esc(g.name)}">${coverHTML(g)}</button>
           <div class="tile-info"><b>${esc(g.name)}</b><span class="pill new">${esc(sysLabel(g))}</span>
           <small>${esc(shownPath(l.modsDir))}</small>${custom}</div></div>`;
       }
-      const input = S.pathInput === g.id
-        ? `<p class="hint">${esc(t("err.no_picker"))}</p><div class="field"><input id="path-${esc(g.id)}" placeholder="${esc(t("path_prompt"))}" aria-label="${esc(t("path_prompt"))}" autocomplete="off" spellcheck="false">
-           <button class="btn" data-action="save-path" data-game="${esc(g.id)}">${esc(t("save"))}</button></div>` : "";
       return `<div class="tile missing" data-name="${esc(g.name.toLowerCase())}"${shown(g) ? "" : " hidden"}>${coverHTML(g)}
         <div class="tile-info"><b>${esc(g.name)}</b><span class="pill muted">${esc(t("not_found"))}</span>
         <button class="btn" data-action="choose-path" data-game="${esc(g.id)}">${icon("folder")}${esc(t("choose_folder"))}</button>${input}</div></div>`;
@@ -487,7 +496,7 @@
     const meta = (sub ? [kindMeta(m)] : [it.imported ? t("imported") : it.file, fmtSize(it.size), fmtDate(it.modified), kindMeta(m)])
       .filter(Boolean).join(" · ");
     const others = (groups.get(m.group) || []).filter((x) => x.k !== k && sameGroup(x.m, m));
-    const notes = notesOf(m);
+    const notes = openNotes(m);
     if (others.some((x) => x.it.path !== it.path)) notes.unshift({ code: "only_one", level: "info" });
     const check = m.selectable ? `<span class="check${on ? "" : " unchecked"}${others.length ? " round" : ""}">${on ? icon("check") : ""}</span>` : `<span class="check disabled"></span>`;
     const attrs = m.selectable
@@ -516,7 +525,7 @@
       .filter(Boolean).join(" · ");
     // Each hint once for the whole pack.
     const seen = new Set();
-    const notes = it.mods.flatMap(notesOf).filter((n) => {
+    const notes = it.mods.flatMap(openNotes).filter((n) => {
       const key = n.level + noteText(n);
       return seen.has(key) ? false : seen.add(key);
     });
@@ -560,6 +569,7 @@
           ${forgetHTML(o)}</span></div>`).join("") + `</div>`;
       }
     }
+    if (!rows && S.scanning) return gameBanners() + `<div class="empty"><div class="spinner"></div><span>${esc(t("scanning"))}</span></div>` + others;
     if (!rows) {
       return gameBanners() + `<div class="empty">${icon("tray")}<b>${esc(t("empty_title"))}</b><span>${esc(t("empty_text"))}</span></div>` + others;
     }
@@ -862,8 +872,10 @@
     if (S.view === "stop" || !files.length) return;
     if (S.running) { toast(t("please_wait")); return; }
     const usable = (f) => FILE_TYPES.includes((f.name.split(".").pop() || "").toLowerCase());
+    // Big archives are often split. The parts only work next to each other.
+    const part = files.find((f) => !usable(f) && /\.(7z|zip|rar)\.\d{3}$/i.test(f.name));
     const refused = files.filter((f) => !usable(f)).map((f) => f.name);
-    const problems = refused.length === 1 ? [t("err.unsupported_file", { file: refused[0] })]
+    const problems = part ? [t("err.split_file", { file: part.name })] : refused.length === 1 ? [t("err.unsupported_file", { file: refused[0] })]
       : refused.length ? [t("err.unsupported_files", { files: refused.slice(0, 5).join(", ") + (refused.length > 5 ? " …" : "") })] : [];
     const added = [];
     let listNew = false;
@@ -1053,6 +1065,8 @@
       await run("", () => api("POST", "/api/open", { game: S.game, what: "mods" }));
     },
     async launch() {
+      // A password that was typed but not saved would be missing in the game.
+      if (S.typed["coop-pw"]?.trim() && document.getElementById("coop-pw") && !(await actions["save-coop"]())) return;
       await run("", async () => {
         await api("POST", "/api/launch", { game: S.game });
         toast(t("toast_launch", { game: game().name }));
@@ -1060,7 +1074,7 @@
     },
     async "save-coop"() {
       const pw = document.getElementById("coop-pw")?.value || "";
-      await run("", async () => {
+      return run("", async () => {
         await api("POST", "/api/coop-password", { password: pw });
         if (S.installed?.coop) S.installed.coop.password = pw.trim();
         untype("coop-pw");

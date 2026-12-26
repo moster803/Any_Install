@@ -35,18 +35,26 @@ func exists(p string) bool {
 
 // patience repeats file operations that fail because another program has
 // the file open for a moment. On Windows the virus scanner looks into every
-// new file. All steps of one change share the waiting time, so many locked
-// files do not add up.
+// new file. A step that works in the end gives the full time to the next
+// one, so a pack with many mods survives many short locks. Files that stay
+// locked do not add up.
 type patience struct{ left time.Duration }
 
-func newPatience() patience { return patience{left: 1600 * time.Millisecond} }
+const patienceTime = 3 * time.Second
+
+func newPatience() patience { return patience{left: patienceTime} }
 
 func (w *patience) try(f func() error) error {
 	for wait := 50 * time.Millisecond; ; wait *= 2 {
 		err := f()
-		if err == nil || w.left < wait || sys.ErrorKind(err) != "in_use" {
+		if err == nil {
+			w.left = patienceTime
+			return nil
+		}
+		if w.left <= 0 || sys.ErrorKind(err) != "in_use" {
 			return err
 		}
+		wait = min(wait, w.left)
 		time.Sleep(wait)
 		w.left -= wait
 	}

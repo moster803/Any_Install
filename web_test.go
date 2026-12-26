@@ -70,7 +70,7 @@ func TestTextsInBothLanguages(t *testing.T) {
 func TestEveryCodeHasAText(t *testing.T) {
 	de := texts(t, "de")
 	codes := map[string]string{} // key -> file
-	for _, c := range []string{"in_use", "disk_full", "permission", "read_only", "path_too_long", "broken", "wrong_type", "multi_part", "busy"} {
+	for _, c := range []string{"in_use", "disk_full", "permission", "read_only", "path_too_long", "broken", "wrong_type", "multi_part", "busy", "virus"} {
 		codes["err."+c] = "error kinds"
 	}
 	find := func(dir, prefix, pattern string) {

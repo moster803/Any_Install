@@ -113,7 +113,13 @@ func (m *Manager) tracked() ([]TrackedMod, error) {
 // list is replaced (the plan removed files it no longer has), and files
 // it now owns are taken away from other mods, so switching those off
 // cannot move them.
-func (tx *Tx) Track(mod TrackedMod) error {
+func (tx *Tx) Track(mod TrackedMod) error { return tx.track(mod, false) }
+
+// TrackShared is Track for games whose mods may bring the same library: a
+// mod that keeps a DLL of its own also keeps the files both have.
+func (tx *Tx) TrackShared(mod TrackedMod) error { return tx.track(mod, true) }
+
+func (tx *Tx) track(mod TrackedMod, shared bool) error {
 	key := func(f string) string {
 		if runtime.GOOS == "windows" {
 			return strings.ToLower(f)
@@ -140,7 +146,9 @@ func (tx *Tx) Track(mod TrackedMod) error {
 			}
 		}
 		if len(keep) > 0 {
-			t.Files = keep
+			if !shared || !hasDLL(keep) {
+				t.Files = keep
+			}
 			list = append(list, t)
 		}
 	}
@@ -157,4 +165,13 @@ func (tx *Tx) Track(mod TrackedMod) error {
 		return err
 	}
 	return tx.WriteFile(tx.m.trackPath(), b)
+}
+
+func hasDLL(files []string) bool {
+	for _, f := range files {
+		if strings.EqualFold(filepath.Ext(f), ".dll") {
+			return true
+		}
+	}
+	return false
 }

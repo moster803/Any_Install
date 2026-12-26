@@ -252,6 +252,13 @@ var knownERMods = map[string]bool{
 	"skiptheintro": true, "unlockthefps": true,
 }
 
+// proxyDLLs stand in for a DLL of Windows or the graphics driver (ReShade,
+// upscalers). They work only next to eldenring.exe, not as a mod.
+var proxyDLLs = map[string]bool{
+	"dxgi.dll": true, "d3d11.dll": true, "d3d12.dll": true, "winmm.dll": true, "version.dll": true,
+	"winhttp.dll": true, "xinput1_3.dll": true, "xinput1_4.dll": true, "nvngx.dll": true,
+}
+
 // dllMods detects DLL mods for the Elden Mod Loader. Lots of downloads
 // contain DLLs (programs, installers, mods for other games), so it needs a
 // clear sign: the download is named after the game, the mod is known, or a
@@ -269,6 +276,9 @@ func dllMods(bb map[string][]string, entries []archive.Entry, base string) []Fou
 		name := strings.ToLower(e.Base())
 		ext := path.Ext(name)
 		if programExts[ext] || strings.HasSuffix(name, ".deps.json") || strings.HasSuffix(name, ".runtimeconfig.json") {
+			return nil
+		}
+		if proxyDLLs[name] {
 			return nil
 		}
 		if ext == ".dll" && name != erLoaderDLL && name != "ersc.dll" {
@@ -316,7 +326,7 @@ func dllMods(bb map[string][]string, entries []archive.Entry, base string) []Fou
 		}
 		out = append(out, unsureER(f, otherSoulsGame(base) || !named && !known && !(config && inMods)))
 	}
-	markVariants(out)
+	markVariants(out, func(f Found) string { return f.ModID })
 	return out
 }
 
@@ -567,10 +577,13 @@ func (g *EldenRing) Status(loc Location, inst []Installed, f Found, m *install.M
 			have = m.Version(f.ModID)
 		}
 		switch {
-		case f.Version == "" || have == "" && same:
-			status = StatusInstalled
-		case have != "":
+		case have != "" && f.Version != "" && CompareVersions(f.Version, have) != 0:
 			status = versionStatus(have, f.Version)
+			if status == StatusOlder && same {
+				status = StatusInstalled // the remembered number is wrong
+			}
+		case f.Version == "" || same:
+			status = StatusInstalled
 		}
 		return status, have, append(notes, variantHint(f, status)...)
 	}

@@ -14,7 +14,7 @@ Drei Spiele kennt Any Install besonders gut:
 |---|---|
 | **7 Days to Die** (Steam) | Mods (Ordner mit `ModInfo.xml`) richtig entpacken, egal wie das Archiv gebaut ist. Updates erkennen, falsch entpackte Mods reparieren, Hinweis bei Mods mit eigenem Code (EAC). |
 | **Elden Ring** (Steam) | **Seamless Co-op** installieren und das gemeinsame Passwort setzen, das Passwort bleibt bei Updates erhalten. Dazu der Elden Mod Loader und DLL-Mods. Mods für Mod Engine 2 oder me3 (Mod Engine 3) werden erkannt, aber noch nicht installiert. |
-| **Minecraft Java** | `.jar`-Mods, Ressourcenpakete und Shader. Prüft, ob Mod-Loader und Minecraft-Version passen, und richtet **Fabric mit einem Klick** ein, auch für eine zweite Minecraft-Version. Gemacht für den offiziellen Minecraft Launcher. Ordner von Prism Launcher, MultiMC oder CurseForge lassen sich auch auswählen, den Mod-Loader richtest du dann aber dort ein. |
+| **Minecraft Java** | `.jar`-Mods, Ressourcenpakete und Shader. Prüft, ob Mod-Loader und Minecraft-Version passen, und richtet **Fabric mit einem Klick** ein, auch für eine zweite Minecraft-Version. Gemacht für den offiziellen Minecraft Launcher. Ordner von Prism Launcher, MultiMC oder CurseForge kannst du in der Spielauswahl über **„Anderen Ordner wählen“** nehmen, den Mod-Loader richtest du dann aber dort ein. |
 
 ## Alle anderen Steam-Spiele
 
@@ -138,7 +138,8 @@ Die drei Spiele mit Spezial-Unterstützung (die anderen stehen oben):
 | Minecraft Java | `%APPDATA%\.minecraft\mods`, `resourcepacks`, `shaderpacks` (Linux: `~/.minecraft`) |
 
 Steam wird automatisch gefunden, mit allen Spielebibliotheken auf allen Laufwerken.
-Ein Spiel in einem ungewöhnlichen Ordner kann man in der Spielauswahl selbst wählen.
+Ein Spiel in einem ungewöhnlichen Ordner kann man in der Spielauswahl selbst wählen: über
+**„Ordner wählen …“** oder, wenn schon einer gefunden wurde, über **„Anderen Ordner wählen“**.
 
 ## Sicherheit
 

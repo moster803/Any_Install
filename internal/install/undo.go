@@ -28,7 +28,8 @@ func (tx *Tx) Rollback() error {
 		return nil
 	}
 	tx.done = true
-	u := undoing{m: tx.m, r: &tx.rec, own: true, wait: tx.wait}
+	// The change may have failed because its waiting time was used up.
+	u := undoing{m: tx.m, r: &tx.rec, own: true, wait: newPatience()}
 	err := u.run(true)
 	tx.closeJournal()
 	if err != nil {
@@ -75,7 +76,7 @@ func (m *Manager) Recover() error {
 		if !r.Unfinished {
 			break
 		}
-		u := undoing{m: m, r: &r}
+		u := undoing{m: m, r: &r, wait: newPatience()}
 		if err := u.run(false); err != nil {
 			if !errors.Is(err, errLocked) {
 				failed = err

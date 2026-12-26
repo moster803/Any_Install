@@ -227,14 +227,15 @@ body.dragging::after {
 .sub.small { font-size: .9rem; }
 .codeline { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
 .codeline code { font-family: var(--mono); font-size: .85rem; background: var(--bg); border-radius: 6px; padding: 6px 10px; overflow-wrap: anywhere; user-select: all; }
-.banner a.link { display: inline-block; margin-top: 8px; }
+.banner a.link { display: inline-block; padding: 12px 6px; margin: 0 -6px; }
 
 /* ---------- done ---------- */
-.done { overflow-y: auto; display: grid; justify-items: center; align-content: start; text-align: center; gap: 14px; padding: 16px 24px 28px; }
+.done { overflow-y: auto; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: center; align-content: start; text-align: center; gap: 14px; padding: 16px 24px 28px; }
 .bigcheck { width: 72px; height: 72px; border-radius: 50%; background: var(--go-soft); color: var(--go); display: grid; place-items: center; }
 .bigcheck .ic { width: 40px; height: 40px; stroke-width: 2.6; }
 .donelist { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; text-align: left; width: min(100%, 620px); }
 .donelist li { display: flex; align-items: baseline; gap: 10px; background: var(--surface); border-radius: 10px; padding: 10px 16px; }
+.donelist li b { min-width: 0; overflow-wrap: anywhere; }
 .donelist .ic { color: var(--go); stroke-width: 3; position: relative; top: 2px; }
 .donelist .muted { font-size: .9rem; margin-left: auto; text-align: right; color: var(--muted); }
 .done .card, .done .banner { width: min(100%, 620px); text-align: left; margin: 0; }

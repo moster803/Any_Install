@@ -586,7 +586,7 @@ func (g *Minecraft) Installed(loc Location, _ *install.Manager) []Installed {
 			ids[it.ID] = true
 			if m, ok := readJarCached(full); ok {
 				it.Name, it.ModID, it.Version, it.Loader, it.MCVersion = m.Name, m.ID, m.Version, m.Loader, m.MC
-				it.MCLabel, it.Also = DescribeMC(m.MC), m.Also
+				it.MCLabel, it.Also, it.deps = DescribeMC(m.MC), m.Also, m.Deps
 				if enabled {
 					it.Notes = compatNotes(profiles, it.reqs(), other)
 					// Fabric refuses to start with a mod for another version.
@@ -597,6 +597,13 @@ func (g *Minecraft) Installed(loc Location, _ *install.Manager) []Installed {
 				}
 			}
 			out = append(out, it)
+		}
+	}
+	if !hasFabricAPI(out) {
+		for i, it := range out {
+			if it.Enabled && needsFabricAPI(profiles, it.reqs()) {
+				out[i].Notes = append(it.Notes, note("warn", "mc_no_fabric_api"))
+			}
 		}
 	}
 	// Each mod fits an installed Fabric, but not all fit the same one.
@@ -656,7 +663,7 @@ func (g *Minecraft) Status(loc Location, inst []Installed, f Found, _ *install.M
 	req, _, fits := fitting(profiles, f.reqs())
 	old, dst := jarTarget(loc, inst, f)
 	if req.Loader == "fabric" || req.Loader == "quilt" {
-		if (slices.Contains(req.Deps, "fabric-api") || slices.Contains(req.Deps, "fabric")) && !hasFabricAPI(inst) {
+		if needsFabricAPI(profiles, f.reqs()) && !hasFabricAPI(inst) {
 			notes = append(notes, note("info", "mc_needs_fabric_api"))
 		}
 		if fits && (old == nil || old.Enabled) {
@@ -699,6 +706,14 @@ func fitsFabric(profiles []Profile, reqs []LoaderReq, mc string) bool {
 }
 
 // hasFabricAPI reports whether the Fabric API is there and switched on.
+// needsFabricAPI reports whether a mod runs on Fabric or Quilt and asks for
+// the mod Fabric API there.
+func needsFabricAPI(profiles []Profile, reqs []LoaderReq) bool {
+	r, _, _ := fitting(profiles, reqs)
+	return (r.Loader == "fabric" || r.Loader == "quilt") &&
+		(slices.Contains(r.Deps, "fabric-api") || slices.Contains(r.Deps, "fabric"))
+}
+
 func hasFabricAPI(inst []Installed) bool {
 	for _, it := range inst {
 		if !it.Enabled {
@@ -810,8 +825,20 @@ func (g *Minecraft) Launch(Location) error {
 
 func (g *Minecraft) Tips(loc Location, installed []Found) []Note {
 	var tips []Note
-	if id := fittingProfile(Profiles(loc.Root), installed); id != "" && !otherLauncher(loc) {
-		tips = append(tips, note("info", "tip_mc_profile", "profile", launcherProfileName(loc.Root, id)))
+	profiles := Profiles(loc.Root)
+	for _, f := range installed {
+		if needsFabricAPI(profiles, f.reqs()) && !hasFabricAPI(g.Installed(loc, nil)) {
+			tips = append(tips, note("warn", "tip_mc_fabric_api"))
+			break
+		}
+	}
+	if id := fittingProfile(profiles, installed); id != "" && !otherLauncher(loc) {
+		name, ok := launcherProfileName(loc.Root, id)
+		code := "tip_mc_profile"
+		if !ok {
+			code = "tip_mc_no_profile"
+		}
+		tips = append(tips, note("info", code, "profile", name))
 	}
 	return append(tips, note("info", "tip_mc_coop"))
 }
@@ -835,8 +862,11 @@ func fittingProfile(profiles []Profile, mods []Found) string {
 }
 
 // launcherProfileName returns the name the Minecraft Launcher shows for a
-// version (for example "fabric-loader-1.21.1"), or the version id.
-func launcherProfileName(mcDir, versionID string) string {
+// version (for example "fabric-loader-1.21.1"). ok is false if no profile
+// uses the version, for example because the player deleted it; the name is
+// the version id then.
+func launcherProfileName(mcDir, versionID string) (name string, ok bool) {
+	ok = true // other launchers write no such file
 	for _, f := range launcherProfileFiles {
 		b, err := os.ReadFile(filepath.Join(mcDir, f))
 		if err != nil {
@@ -851,11 +881,15 @@ func launcherProfileName(mcDir, versionID string) string {
 		if json.Unmarshal(b, &j) != nil {
 			continue
 		}
+		ok = false
 		for _, p := range j.Profiles {
-			if p.LastVersionID == versionID && p.Name != "" {
-				return p.Name
+			if p.LastVersionID == versionID {
+				if p.Name == "" {
+					return versionID, true
+				}
+				return p.Name, true
 			}
 		}
 	}
-	return versionID
+	return versionID, ok
 }

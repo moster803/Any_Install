@@ -68,7 +68,7 @@ var nexusFile = regexp.MustCompile(`^(.+?)-\d+-(\d+(?:-\d+)*[a-z]?)-\d{9,11}$`)
 func downloadName(p string) (name, version string) {
 	base := fileBase(p)
 	if m := nexusFile.FindStringSubmatch(base); m != nil {
-		return strings.TrimSpace(m[1]), strings.ReplaceAll(m[2], "-", ".")
+		return cutVersion(strings.TrimSpace(m[1])), strings.ReplaceAll(m[2], "-", ".")
 	}
 	version = VersionFromName(base)
 	if version != "" && strings.HasSuffix(base, version) {
@@ -79,6 +79,17 @@ func downloadName(p string) (name, version string) {
 		name = base
 	}
 	return name, version
+}
+
+var nameVersion = regexp.MustCompile(`(?i)[\s_\-.]+(?:v?\d+(?:[._]\d+)+[a-z]?|v\d+)$`)
+
+// cutVersion cuts a version off the end of a name, so that the next version
+// of a mod gets the same name and id.
+func cutVersion(s string) string {
+	if m := nameVersion.FindStringIndex(s); m != nil && m[0] > 0 {
+		return s[:m[0]]
+	}
+	return s
 }
 
 // Folders that stand for a place in the game folder. They are never taken
@@ -191,7 +202,7 @@ func (g *Generic) analyzeGeneric(src archive.Source, entries []archive.Entry) []
 		if root == "" || g.gameFolder(path.Base(root)) {
 			return SafeFolderName(base)
 		}
-		return SafeFolderName(path.Base(root))
+		return SafeFolderName(cutVersion(path.Base(root)))
 	}
 	folder := named(root)
 
@@ -438,7 +449,7 @@ func (g *Generic) analyzePaks(files []string, root, base, version string) []Foun
 	name := base
 	for _, c := range g.pakPlace(groups[0].dir, 0, depth) {
 		if !vagueDirs[strings.ToLower(c)] {
-			name = c
+			name = cutVersion(c)
 		}
 	}
 	together := true // all below the same ~mods folder
@@ -453,6 +464,36 @@ func (g *Generic) analyzePaks(files []string, root, base, version string) []Foun
 				seen[k] = true
 			}
 		}
+	}
+	// Alternatives have a pak in common, or names that only differ in a
+	// number or in the name of their folder ("Low/Sky_Low_P.pak").
+	alike := map[string]int{}
+	marks := func(gr *group) []string {
+		label := plainName(gr.label)
+		out := map[string]bool{"label " + label: label != ""}
+		for _, f := range gr.files {
+			if b := strings.ToLower(path.Base(f)); strings.HasSuffix(b, ".pak") {
+				out["file "+b] = true
+				b = strings.TrimSuffix(strings.TrimSuffix(b, ".pak"), "_p")
+				rest := strings.Replace(plainName(b), label, "", 1)
+				out["stem "+rest] = rest != ""
+			}
+		}
+		var list []string
+		for k, ok := range out {
+			if ok {
+				list = append(list, k)
+			}
+		}
+		return list
+	}
+	for _, gr := range groups {
+		for _, k := range marks(gr) {
+			alike[k]++
+		}
+	}
+	alternative := func(gr *group) bool {
+		return slices.ContainsFunc(marks(gr), func(k string) bool { return alike[k] > 1 })
 	}
 	used := map[string]bool{}
 	unique := func(name, file string) string {
@@ -489,6 +530,8 @@ func (g *Generic) analyzePaks(files []string, root, base, version string) []Foun
 				f.Name = unique(f.Name, "")
 			case addOn.MatchString(gr.label):
 				f.Name = unique(name+" - "+gr.label, "")
+			case len(place) > 0 && !vagueDirs[strings.ToLower(place[len(place)-1])] && !alternative(gr):
+				f.Name = unique(place[len(place)-1], "") // a mod of its own
 			default:
 				f.Variant = unique(gr.label, gr.files[0])
 			}
@@ -498,6 +541,11 @@ func (g *Generic) analyzePaks(files []string, root, base, version string) []Foun
 	}
 	return out
 }
+
+var notLetters = regexp.MustCompile(`[^\p{L}]+`)
+
+// plainName is a name without numbers, spaces and signs.
+func plainName(s string) string { return notLetters.ReplaceAllString(strings.ToLower(s), "") }
 
 // pakPlace returns those folders of a path that are not the game's own, as
 // "Phoenix/Content/Paks/~mods" is. from and to select a part of the path.
@@ -936,6 +984,9 @@ func (g *Generic) isCurrent(it Installed, f Found, o outcome) bool {
 		return true
 	}
 	id := strings.ToLower(it.ModID)
+	if cutVersion(id) == f.ModID && sharesFile(it, f) {
+		return true // installed when the version was still part of the name
+	}
 	switch f.Parts[0] {
 	case typePak:
 		// Version 0.2.0 named the mod after a folder in the download, even
@@ -961,7 +1012,11 @@ func (g *Generic) isCurrent(it Installed, f Found, o outcome) bool {
 	// Loose files from an old version of Any Install or put there by hand:
 	// it is this mod if most of its DLLs are there.
 	mine := slices.ContainsFunc(o.present, func(p string) bool { return belowAny(it.Paths, p) })
-	return mine && len(o.present)*2 >= len(o.dlls)
+	like := func(p string) bool {
+		a, b := plainName(strings.TrimSuffix(filepath.Base(p), filepath.Ext(p))), plainName(f.ModID)
+		return a != "" && b != "" && (strings.Contains(a, b) || strings.Contains(b, a))
+	}
+	return mine && (len(o.present)*2 > len(o.dlls) || len(o.present)*2 == len(o.dlls) && slices.ContainsFunc(o.present, like))
 }
 
 // replaces reports whether nothing would be left of an installed mod.
@@ -1004,6 +1059,7 @@ func (g *Generic) leftovers(o outcome, f Found) []string {
 			out = append(out, p)
 		}
 	}
+	rec := g.readRecords(Manager(g.loc))
 	for i, it := range append(slices.Clone(o.current), o.other...) {
 		if i < len(o.current) && !o.loose {
 			for _, p := range it.Paths {
@@ -1013,6 +1069,9 @@ func (g *Generic) leftovers(o outcome, f Found) []string {
 		}
 		if files, ok := o.files[it.ID]; ok {
 			for _, p := range files {
+				if rec.neededBy(p, strings.ToLower(it.ModID)) {
+					continue // another mod came with the same library
+				}
 				remove(p)
 				remove(g.parked(strings.TrimPrefix(it.ID, "t:"), p))
 			}
@@ -1102,12 +1161,16 @@ func (g *Generic) modOps(loc Location, f Found) []install.Op {
 		}
 		return ops
 	}
-	return []install.Op{{Kind: install.ReplaceDir, Src: f.Key, Dst: own}}
+	return []install.Op{{Kind: install.ReplaceDir, Src: f.Key, Dst: own, Keep: keepSettings}}
 }
 
 // keepAll leaves every file that is already there as it is. It is used for
 // the settings of the player.
 var keepAll = []string{"*"}
+
+// keepSettings are files a mod writes next to its DLL. An update takes them
+// over if the download does not bring them.
+var keepSettings = []string{"*.json", "*.cfg", "*.ini", "*.dat", "settings.xml", "config.xml"}
 
 // loaderOps unpacks a mod loader into the game folder. The player's
 // settings survive, but start scripts and doorstop_config.ini have to fit
@@ -1189,7 +1252,7 @@ func thunderOps(loc Location, f Found) []install.Op {
 	}
 	if len(ops) == 0 {
 		// A plain package: everything goes into its plugin folder.
-		return []install.Op{{Kind: install.ReplaceDir, Src: f.Key, Dst: own}}
+		return []install.Op{{Kind: install.ReplaceDir, Src: f.Key, Dst: own, Keep: keepSettings}}
 	}
 	for _, k := range rest {
 		kind := install.PutFile

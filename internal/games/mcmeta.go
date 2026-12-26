@@ -44,7 +44,7 @@ func loaderReqs(loader, mc string, deps []string, also []LoaderReq) []LoaderReq 
 }
 
 func (f Found) reqs() []LoaderReq      { return loaderReqs(f.Loader, f.MCVersion, f.Deps, f.Also) }
-func (it Installed) reqs() []LoaderReq { return loaderReqs(it.Loader, it.MCVersion, nil, it.Also) }
+func (it Installed) reqs() []LoaderReq { return loaderReqs(it.Loader, it.MCVersion, it.deps, it.Also) }
 
 // jarMetaFiles are the files that identify a mod jar.
 var jarMetaFiles = []string{
@@ -139,6 +139,9 @@ func lenientJSON(b []byte, v any) error {
 		switch {
 		case esc:
 			esc = false
+			if c == '\'' { // \' is not JSON, but Fabric's reader accepts it
+				out.Truncate(out.Len() - 1)
+			}
 		case c == '\\' && in:
 			esc = true
 		case c == '"':

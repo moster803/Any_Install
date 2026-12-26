@@ -167,6 +167,26 @@ check("usable files are taken, the others are named", { game: "steam-227300" }, 
   if ((await text(pg, "#content")).includes("hineingezogen")) throw new Error("the file is still in the list");
 });
 
+check("a part of a split archive says what to do", { game: "7dtd" }, async ({ pg }) => {
+  await drop(pg, ["Overhaul.7z.001", "Overhaul.7z.002"]);
+  has(await text(pg, ".dialog"), "ist ein Teil von einem aufgeteilten Archiv", "message");
+});
+
+check("an empty list tells that it is searching", { game: "7dtd" }, async ({ pg }) => {
+  let wait = 0;
+  await pg.route(/api\/scan/, async (r) => { await sleep(wait); await r.fulfill({ json: { items: [], others: [] } }); });
+  await pg.click("[data-action=refresh]");
+  await sleep(300);
+  has(await text(pg, "#content"), "Keine neuen Mods gefunden", "empty list");
+  wait = 1200;
+  await sleep(3000); // coming back too soon does not search again
+  await pg.evaluate(() => window.dispatchEvent(new Event("focus")));
+  await sleep(400);
+  has(await text(pg, "#content"), "Durchsuche", "while searching");
+  await sleep(1300);
+  has(await text(pg, "#content"), "Keine neuen Mods gefunden", "after searching");
+});
+
 check("a file that is no mod for this game says so", { game: "7dtd" }, async ({ pg }) => {
   await drop(pg, ["Kaputt.zip", "Truck.scs"]);
   const msg = await text(pg, ".dialog");
@@ -230,6 +250,21 @@ check("a late error of another game is dropped", {}, async ({ pg }) => {
 });
 
 // ---------- typing and keyboard ----------
+
+check("a typed co-op password is saved before the game starts", { game: "eldenring" }, async ({ pg, app }) => {
+  await pg.route(/api\/install$/, async (r) => {
+    const res = await r.fetch();
+    await r.fulfill({ json: { ...(await res.json()), canLaunch: true } });
+  });
+  const ini = path.join(app.root, "Steam/steamapps/common/ELDEN RING/Game/SeamlessCoop/ersc_settings.ini");
+  let saved = "";
+  await pg.route(/api\/launch/, (r) => { saved = fs.readFileSync(ini, "utf8"); return r.fulfill({ json: { ok: true } }); });
+  await pg.click("[data-action=install]"); await pg.waitForSelector(".done");
+  await pg.fill("#coop-pw", "Kumpelabend9");
+  await pg.click(".done [data-action=launch]");
+  await sleep(400);
+  has(saved, "Kumpelabend9", "password when the game starts");
+});
 
 check("typed text, focus and cursor survive", { game: "eldenring" }, async ({ pg, app }) => {
   await pg.click("[data-action=install]"); await pg.waitForSelector(".done");
@@ -295,6 +330,21 @@ check("a folder can be typed when there is no folder window", { game: "7dtd" }, 
   same(await text(pg, ".dialog"), "", "closed");
 });
 
+check("another folder can be chosen for a game that was found", {}, async ({ pg, app }) => {
+  await pg.route(/api\/game-path/, (r) => (r.request().postDataJSON().pick ? r.fulfill({ status: 409, json: { error: "no_picker" } }) : r.continue()));
+  await pg.click("[data-action=choose-path][data-game=minecraft]");
+  await pg.waitForSelector("#path-minecraft");
+  const other = path.join(app.root, "Prism/instances/Test/minecraft");
+  fs.mkdirSync(path.join(other, "mods"), { recursive: true });
+  fs.writeFileSync(path.join(other, "options.txt"), "");
+  await pg.fill("#path-minecraft", other); await pg.press("#path-minecraft", "Enter");
+  await sleep(400);
+  has(await text(pg, ".tile:has([data-game=minecraft])"), "Prism", "folder on the tile");
+  await pg.click("[data-action=reset-path][data-game=minecraft]");
+  await sleep(300);
+  if ((await text(pg, ".tile:has([data-game=minecraft])")).includes("Prism")) throw new Error("still the other folder");
+});
+
 // ---------- Minecraft ----------
 
 const mcMod = (name, loader, code, mc) => mod(name, { kind: "jar", loader, mcVersion: mc, mcLabel: mc + "+", checked: false, notes: [{ code, level: "error", params: { loader, mc: mc + "+", need: mc + "+", have: "1.21.1" } }] });
@@ -343,6 +393,15 @@ check("Minecraft: Fabric setup asks for all mods that wait for it", {}, async ({
   await pg.click("[data-action=fabric]");
   await sleep(300);
   same(sent, { req: [sodium.mcVersion, "1.21.4", mine.mcVersion].join("\n"), mc: "" }, "request");
+});
+
+check("no hint asks for a mod that is ticked as well", {}, async ({ pg }) => {
+  const sodium = mod("Sodium", { kind: "jar", loader: "fabric", notes: [{ code: "mc_needs_fabric_api", level: "info" }] });
+  const api = mod("Fabric API", { kind: "jar", loader: "fabric", modId: "fabric-api" });
+  await mcState(pg, [], [sodium, api]);
+  if ((await text(pg, rowOf("Sodium"))).includes("Fabric API")) throw new Error("the hint is there although Fabric API is ticked");
+  await pg.click(rowOf("Fabric API"));
+  has(await text(pg, rowOf("Sodium")), "Braucht zusätzlich den Mod „Fabric API“", "hint without Fabric API");
 });
 
 check("Minecraft: no Fabric button for the folder of another launcher", {}, async ({ pg }) => {

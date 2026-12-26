@@ -97,12 +97,12 @@ func pickMC(reqs, installed []string, have map[string]bool, versions []gameVersi
 		return n
 	}
 	best := ""
-	var score [4]int
+	var score [6]int
 	for _, v := range versions { // newest first
 		if !v.Stable {
 			continue
 		}
-		s := [4]int{matching(reqs, v.Version), matching(installed, v.Version)}
+		s := [6]int{matching(reqs, v.Version), matching(installed, v.Version)}
 		if len(reqs) > 0 && s[0] == 0 {
 			continue
 		}
@@ -110,15 +110,33 @@ func pickMC(reqs, installed []string, have map[string]bool, versions []gameVersi
 			if namesVersion(r, v.Version) {
 				s[2]++
 			}
+			if tooNew(r, v.Version) {
+				s[3]--
+			}
+			for _, p := range strings.Fields(r) {
+				if base, ok := strings.CutPrefix(p, ">="); ok && strings.Count(base, ".") == 2 && CompareVersions(base, "26") < 0 && CompareVersions(strings.TrimSuffix(base, "-"), v.Version) == 0 {
+					s[5]++
+				}
+			}
 		}
 		if have[v.Version] {
-			s[3] = 1
+			s[4] = 1
 		}
 		if best == "" || slices.Compare(s[:], score[:]) > 0 {
 			best, score = v.Version, s
 		}
 	}
 	return best
+}
+
+// tooNew: since 26.1 Minecraft is built differently, and mods for older
+// versions do not run on it, also if they write just ">=1.21.5".
+func tooNew(req, version string) bool {
+	if CompareVersions(version, "26") < 0 {
+		return false
+	}
+	ok, known := MatchMC(req, "1.21.11")
+	return ok && known
 }
 
 // namesVersion reports whether a requirement like "~1.21.1" names this

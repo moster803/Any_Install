@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -725,7 +726,7 @@ func (g *Generic) record(tx *install.Tx, f Found, plan install.Plan) error {
 			return nil
 		}
 	}
-	return tx.Track(install.TrackedMod{ID: f.ModID, Name: f.Name, Version: f.Version, Files: own})
+	return tx.TrackShared(install.TrackedMod{ID: f.ModID, Name: f.Name, Version: f.Version, Files: own})
 }
 
 // opTargets lists the files a step of a plan writes. files are the files
@@ -762,7 +763,7 @@ func pathKey(p string) string {
 type records struct {
 	g     *Generic
 	mods  []install.TrackedMod
-	owner map[string]string // pathKey of a file -> lower-case id of its mod
+	owner map[string][]string // pathKey of a file -> lower-case ids of its mods
 	dirs  map[string]folderInfo
 }
 
@@ -770,13 +771,15 @@ type records struct {
 type folderInfo struct {
 	ids     map[string]bool // mods with files in it
 	unknown bool            // it holds a DLL that no mod is known to own
+	extra   bool            // it holds any file that no mod is known to own
+	dll     bool            // it holds a DLL of a known mod
 }
 
 func (g *Generic) readRecords(m *install.Manager) *records {
-	r := &records{g: g, mods: m.Tracked(), owner: map[string]string{}, dirs: map[string]folderInfo{}}
+	r := &records{g: g, mods: m.Tracked(), owner: map[string][]string{}, dirs: map[string]folderInfo{}}
 	for _, t := range r.mods {
 		for _, f := range t.Files {
-			r.owner[pathKey(f)] = strings.ToLower(t.ID)
+			r.owner[pathKey(f)] = append(r.owner[pathKey(f)], strings.ToLower(t.ID))
 		}
 	}
 	return r
@@ -791,10 +794,14 @@ func (r *records) look(p string) folderInfo {
 		if err != nil || d.IsDir() {
 			return nil
 		}
-		if id, ok := r.owner[pathKey(r.g.active(f))]; ok {
-			info.ids[id] = true
-		} else if strings.EqualFold(filepath.Ext(f), ".dll") {
-			info.unknown = true
+		if ids := r.owner[pathKey(r.g.active(f))]; len(ids) > 0 {
+			for _, id := range ids {
+				info.ids[id] = true
+			}
+			info.dll = info.dll || strings.EqualFold(filepath.Ext(f), ".dll")
+		} else {
+			info.extra = true
+			info.unknown = info.unknown || strings.EqualFold(filepath.Ext(f), ".dll")
 		}
 		return nil
 	})
@@ -825,13 +832,29 @@ func (r *records) unit(p, id string) string {
 			}
 			dir := filepath.Join(root, first)
 			info := r.look(dir)
-			if len(info.ids) == 1 && info.ids[id] && (!info.unknown || strings.EqualFold(first, id)) {
+			if len(info.ids) == 1 && info.ids[id] && (!info.unknown && (info.dll || !info.extra) || strings.EqualFold(first, id)) {
 				return dir
 			}
 			return p
 		}
 	}
 	return p
+}
+
+// neededBy reports whether another mod that is switched on came with the
+// same file. It stays then when this mod is switched off or removed.
+func (r *records) neededBy(f, id string) bool {
+	for _, t := range r.mods {
+		if strings.EqualFold(t.ID, id) || !slices.ContainsFunc(t.Files, func(p string) bool { return pathKey(p) == pathKey(f) }) {
+			continue
+		}
+		for _, p := range t.Files {
+			if pathKey(p) != pathKey(f) && exists(p) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // installed lists the recorded mods that are still there.
@@ -850,6 +873,9 @@ func (r *records) installed() []Installed {
 			}
 		}
 		for _, f := range t.Files {
+			if r.neededBy(f, id) {
+				continue // goes with the last mod that has it
+			}
 			add(&on, f)
 			add(&off, r.g.parked(t.ID, f))
 		}

@@ -333,7 +333,6 @@ try {
     $bmp = [Drawing.Bitmap]::new($b.Width, $b.Height); $gr = [Drawing.Graphics]::FromImage($bmp); $gr.CopyFromScreen($b.Location, [Drawing.Point]::Empty, $b.Size)
     New-Item -ItemType Directory -Force shots | Out-Null
     $bmp.Save((Join-Path (Get-Location) "shots\desktop.jpg"), [Drawing.Imaging.ImageFormat]::Jpeg)
-    Write-Host "SHOT $([Convert]::ToBase64String([IO.File]::ReadAllBytes((Join-Path (Get-Location) 'shots\desktop.jpg'))))"
     Write-Host "  screen: $($b.Width) x $($b.Height)"
 } catch { Write-Host "  no screenshot: $_" }
 

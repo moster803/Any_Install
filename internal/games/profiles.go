@@ -1101,12 +1101,19 @@ func simsProfile() *profile {
 			return []Found{{Kind: "mod", Name: name, ModID: strings.ToLower(id), Version: version, Folder: file, Parts: []string{"self"}}}
 		}
 		var out []Found
-		for _, c := range choices(files, dirOf, path.Base) {
+		list := choices(files, dirOf, path.Base)
+		labels := map[string]int{}
+		for _, c := range list {
+			labels[plainName(c.label)]++
+		}
+		for _, c := range list {
 			folder := SafeFolderName(variantName(name, c.label))
 			id, _ := simsVersion(folder) // as simsInstalled does it
 			f := Found{Key: c.dir, Kind: "mod", Name: name, ModID: strings.ToLower(id), Version: version,
 				Variant: c.label, Folder: folder, Parts: append([]string{"sims"}, c.files...)}
-			if c.shared != "" {
+			// "Hair/01.package" and "Dress/01.package" have the same name by
+			// chance. Each gets its own folder, so both can be installed.
+			if c.shared != "" && (plainName(strings.TrimSuffix(c.shared, path.Ext(c.shared))) != "" || labels[plainName(c.label)] > 1) {
 				f.Group = variantGroup(name, c.shared)
 			}
 			out = append(out, f)

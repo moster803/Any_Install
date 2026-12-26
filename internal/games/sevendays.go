@@ -472,16 +472,45 @@ func (g *SevenDays) withoutCopies(src archive.Source, entries []archive.Entry, f
 	return out
 }
 
+// optionName is how authors call the folders of a choice.
+var optionName = regexp.MustCompile(`(?i)^(option|variant|version|choose|pick)`)
+
 // separate tells the mods of one download apart: the same mod in several
-// folders is a choice of variants, and different mods get different folder
-// names, or the second would replace the first.
+// folders is a choice of variants. So are different mods whose folders have
+// the same name below "Option 1" and "Option 2": unpacked by hand, one would
+// replace the other. Other mods get different folder names.
 func (g *SevenDays) separate(found []Found) []Found {
+	byFolder := map[string][]int{}
+	for i, f := range found {
+		k := strings.ToLower(f.Folder)
+		byFolder[k] = append(byFolder[k], i)
+	}
+	for _, list := range byFolder {
+		var keys []string
+		ids := map[string]bool{}
+		for _, i := range list {
+			keys = append(keys, found[i].Key)
+			ids[strings.ToLower(found[i].ModID)] = true
+		}
+		if len(ids) < 2 {
+			continue // copies of one mod belong together by its id
+		}
+		choice, labels := true, variantFolders(keys)
+		for _, l := range labels {
+			choice = choice && (optionName.MatchString(l) || plainName(l) != "" && plainName(l) == plainName(labels[0]))
+		}
+		for _, i := range list {
+			if choice {
+				found[i].Group = "folder/" + found[i].Folder
+			}
+		}
+	}
 	folders := map[string]string{} // folder -> mod id
 	for i := range found {
 		f := &found[i]
 		id := strings.ToLower(f.ModID)
 		folder := f.Folder
-		for n := 2; ; n++ {
+		for n := 2; f.Group == ""; n++ {
 			owner, taken := folders[strings.ToLower(f.Folder)]
 			if !taken || owner == id {
 				break
@@ -492,19 +521,21 @@ func (g *SevenDays) separate(found []Found) []Found {
 		}
 		folders[strings.ToLower(f.Folder)] = id
 	}
-	markVariants(found)
+	markVariants(found, func(f Found) string { return f.ModID })
+	markVariants(found, func(f Found) string { return f.Group })
 	return found
 }
 
-// markVariants labels mods with the same id in one download. They are a
-// choice, so only the first one is ticked.
-func markVariants(found []Found) {
-	byID := map[string][]int{}
+// markVariants labels the mods of one download that have the same key.
+// They are a choice, so only the first one is ticked.
+func markVariants(found []Found, key func(Found) string) {
+	same := map[string][]int{}
 	for i, f := range found {
-		id := strings.ToLower(f.ModID)
-		byID[id] = append(byID[id], i)
+		if k := strings.ToLower(key(f)); k != "" {
+			same[k] = append(same[k], i)
+		}
 	}
-	for _, list := range byID {
+	for _, list := range same {
 		if len(list) < 2 {
 			continue
 		}
@@ -809,13 +840,26 @@ func (g *SevenDays) Plan(loc Location, inst []Installed, f Found) (install.Plan,
 	if err := Ready(loc); err != nil {
 		return install.Plan{}, err
 	}
-	op := install.Op{Kind: install.ReplaceDir, Src: f.Key}
 	if it := g.match(inst, f); it != nil {
-		op.Dst, op.Keep = it.Paths[0], g.settingsFiles(it.Paths[0])
-	} else {
-		op.Dst, _ = g.target(loc, inst, f)
+		op, inis := g.updateOp(f, it.Paths[0])
+		return install.Plan{Ops: []install.Op{op}, KeepIni: inis}, nil
 	}
-	return install.Plan{Ops: []install.Op{op}}, nil
+	dst, _ := g.target(loc, inst, f)
+	return install.Plan{Ops: []install.Op{{Kind: install.ReplaceDir, Src: f.Key, Dst: dst}}}, nil
+}
+
+// updateOp replaces the mod folder dir by a download. What the player has
+// changed in the settings of the mod stays: ini files are merged, and a
+// JSON file stays if it fits the new version.
+func (g *SevenDays) updateOp(f Found, dir string) (op install.Op, inis []string) {
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.EqualFold(filepath.Ext(p), ".ini") {
+			inis = append(inis, p)
+		}
+		return nil
+	})
+	return install.Op{Kind: install.ReplaceDir, Src: f.Key, Dst: dir, Keep: g.settingsFiles(dir),
+		Prefer: []string{"config.json", "settings.json"}}, inis
 }
 
 // settingsFiles lists what an update takes over from the installed mod
@@ -885,7 +929,9 @@ func (g *SevenDays) RepairPlan(loc Location, it Installed) (archive.Source, []Fo
 			if have.Version == "" || f.Version == "" || CompareVersions(f.Version, have.Version) <= 0 {
 				continue
 			}
-			op.Dst, op.Keep = have.Paths[0], g.settingsFiles(have.Paths[0])
+			var inis []string
+			op, inis = g.updateOp(f, have.Paths[0])
+			plan.KeepIni = append(plan.KeepIni, inis...)
 		} else if g.sameDir(op.Dst, it.Paths[0]) {
 			op.Dst = it.Paths[0]
 			last = &op
@@ -918,16 +964,22 @@ func (g *SevenDays) Launch(Location) error { return sys.Open("steam://rungameid/
 
 func (g *SevenDays) Tips(loc Location, installed []Found) []Note {
 	var tips []Note
-	code := false
+	var code []string
 	for _, f := range installed {
 		if f.HasCode {
-			code = true
-			tips = append(tips, note("warn", "tip_7dtd_eac", "mod", f.Name))
+			code = append(code, f.Name)
 		}
+	}
+	switch len(code) {
+	case 0:
+	case 1:
+		tips = append(tips, note("warn", "tip_7dtd_eac", "mod", code[0]))
+	default: // an overhaul pack: say it once, not for each of its mods
+		tips = append(tips, note("warn", "tip_7dtd_eac_n", "n", strconv.Itoa(len(code))))
 	}
 	// Mods with code are made and tested on the Windows version of the
 	// game. Big ones often crash the native Linux version.
-	if code && runtime.GOOS == "linux" && !loc.Proton {
+	if len(code) > 0 && runtime.GOOS == "linux" && !loc.Proton {
 		tips = append(tips, note("warn", "tip_7dtd_linux_proton"))
 	}
 	return append(tips, note("info", "tip_7dtd_coop"))

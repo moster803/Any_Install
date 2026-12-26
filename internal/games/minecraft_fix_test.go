@@ -160,6 +160,26 @@ func TestMinecraftFabricAPIHint(t *testing.T) {
 	if got := status(); got != "mc_needs_fabric_api" {
 		t.Errorf("Fabric API switched off: %q", got)
 	}
+	// Installed anyway: the page after installing and the list say so.
+	writeTest(t, filepath.Join(loc.ModsDir, "x.jar"), fabricJar("x", "1", "1.21.1", "fabric-api"))
+	defer func() {
+		for _, it := range g.Installed(loc, nil) {
+			if codes(it.Notes) != "" {
+				t.Errorf("%s with Fabric API: %q", it.Name, codes(it.Notes))
+			}
+		}
+		if got := codes(g.Tips(loc, []Found{f})); strings.Contains(got, "tip_mc_fabric_api") {
+			t.Errorf("tips with Fabric API: %q", got)
+		}
+	}()
+	if got := codes(g.Tips(loc, []Found{f})); !strings.HasPrefix(got, "tip_mc_fabric_api") {
+		t.Errorf("tips: %q", got)
+	}
+	for _, it := range g.Installed(loc, nil) {
+		if want := map[bool]string{true: "mc_no_fabric_api"}[it.ModID == "x"]; codes(it.Notes) != want {
+			t.Errorf("%s without Fabric API: %q", it.Name, codes(it.Notes))
+		}
+	}
 	if err := g.SetEnabled(loc, g.Installed(loc, nil)[0], true); err != nil {
 		t.Fatal(err)
 	}
@@ -212,7 +232,8 @@ func TestMinecraftMultiLoaderJar(t *testing.T) {
 			t.Errorf("%s: %s %q, want %q", c.profile, st, codes(notes), c.want)
 		}
 		writeTest(t, filepath.Join(loc.ModsDir, "dh.jar"), string(zipBytes(jar)))
-		want := strings.TrimSuffix(strings.TrimSuffix(c.want, "mc_needs_fabric_api"), ",")
+		// Installed without Fabric API it keeps Minecraft from starting.
+		want := strings.Replace(c.want, "mc_needs_fabric_api", "mc_no_fabric_api", 1)
 		if got := codes(g.Installed(loc, nil)[0].Notes); got != want {
 			t.Errorf("%s installed: %q, want %q", c.profile, got, want)
 		}

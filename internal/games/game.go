@@ -88,6 +88,7 @@ type Installed struct {
 	Paths     []string `json:"-"` // everything that belongs to the mod
 	files     []string // The Sims 4: the mod files below Paths
 	fresh     bool     // put in by the install that is running
+	deps      []string // Minecraft: other mods this one cannot run without
 	Size      int64    `json:"-"`
 	// Also lists further mod loaders the same jar works with (Minecraft).
 	Also []LoaderReq `json:"also,omitempty"`

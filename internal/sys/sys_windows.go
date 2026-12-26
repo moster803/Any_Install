@@ -136,6 +136,8 @@ func ErrorKind(err error) string {
 		return "in_use"
 	case is(windows.ERROR_DISK_FULL, windows.ERROR_HANDLE_DISK_FULL, windows.ERROR_DISK_QUOTA_EXCEEDED):
 		return "disk_full"
+	case is(windows.ERROR_VIRUS_INFECTED, windows.ERROR_VIRUS_DELETED):
+		return "virus"
 	case is(windows.ERROR_WRITE_PROTECT):
 		return "read_only"
 	case is(windows.ERROR_FILENAME_EXCED_RANGE, windows.ERROR_BUFFER_OVERFLOW):
