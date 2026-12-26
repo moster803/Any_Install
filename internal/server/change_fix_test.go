@@ -168,7 +168,15 @@ func TestFailedRollbackIsReported(t *testing.T) {
 	if err := tx.Apply(nil, install.Plan{Ops: []install.Op{{Kind: install.Remove, Dst: mod}}}); err != nil {
 		t.Fatal(err)
 	}
-	os.RemoveAll(mgr.Root) // now the old mod cannot be put back
+	// Now the old mod cannot be put back. (On Windows the journal is open,
+	// so the whole folder cannot be deleted.)
+	filepath.WalkDir(mgr.Root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.Name() == "a.txt" {
+			os.RemoveAll(filepath.Dir(p))
+			return fs.SkipDir
+		}
+		return nil
+	})
 	w := httptest.NewRecorder()
 	s.abort(w, tx, mgr, archive.ErrDamaged, "HUD")
 	var e apiError
