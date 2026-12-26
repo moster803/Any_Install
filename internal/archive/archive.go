@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync/atomic"
 )
 
 // Entry is one file or folder inside a source. Name always uses "/" and
@@ -289,11 +290,23 @@ func writeFile(dst, rel string, mode fs.FileMode, r io.Reader) error {
 	if err != nil {
 		return err
 	}
-	if _, err := io.Copy(f, r); err != nil {
+	if _, err := io.Copy(f, counted{r}); err != nil {
 		f.Close()
 		return err
 	}
 	return f.Close()
+}
+
+// Unpacked counts the bytes written by Extract since the program was
+// started, for a progress display.
+var Unpacked atomic.Int64
+
+type counted struct{ io.Reader }
+
+func (c counted) Read(b []byte) (int, error) {
+	n, err := c.Reader.Read(b)
+	Unpacked.Add(int64(n))
+	return n, err
 }
 
 func makeDir(dst, rel string) error {

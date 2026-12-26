@@ -119,6 +119,13 @@ func pickMC(reqs, installed []string, have map[string]bool, versions []gameVersi
 				}
 			}
 		}
+		if len(reqs) == 0 {
+			for _, r := range installed {
+				if tooNew(r, v.Version) {
+					s[1]--
+				}
+			}
+		}
 		if have[v.Version] {
 			s[4] = 1
 		}

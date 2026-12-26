@@ -139,7 +139,7 @@ Die drei Spiele mit Spezial-Unterstützung (die anderen stehen oben):
 
 Steam wird automatisch gefunden, mit allen Spielebibliotheken auf allen Laufwerken.
 Ein Spiel in einem ungewöhnlichen Ordner kann man in der Spielauswahl selbst wählen: über
-**„Ordner wählen …“** oder, wenn schon einer gefunden wurde, über **„Anderen Ordner wählen“**.
+**„Ordner wählen“** oder, wenn schon einer gefunden wurde, über **„Anderen Ordner wählen“**.
 
 ## Sicherheit
 
@@ -151,6 +151,8 @@ Ein Spiel in einem ungewöhnlichen Ordner kann man in der Spielauswahl selbst w�
   die letzten 5 solcher Fälle liegen.
 - **Geht mittendrin der PC aus**, setzt Any Install die angefangene Änderung beim nächsten Start
   von selbst zurück.
+- **Bei großen Mods** prüft Any Install vor dem Installieren, ob genug Platz frei ist, und zeigt
+  dabei an, wie weit es ist.
 - **Ohne „Rückgängig“** sind nur zwei Dinge: die Fabric-Einrichtung (das neue Profil kannst du
   im Minecraft Launcher löschen, und von der Profil-Datei des Launchers bleibt eine Kopie daneben
   liegen) und das Co-op-Passwort (trag einfach wieder das alte ein).
@@ -176,6 +178,9 @@ im Ordner `AnyInstall-Daten` neben der Programmdatei.
 - **Passt die Mod-Version zum Spiel?** Die Spielversion steht im Hauptmenü. Große Mods wie Overhauls
   gibt es für jede Spielversion einzeln. Pakete mit kompletter Spielkopie für einen Mod-Launcher passen
   nur zu der Spielversion, die im Paket steckt. Any Install weist darauf hin.
+- **Overhauls für 7 Days to Die** (zum Beispiel War3zuk AIO) brauchen meist eine neue Welt. Installiere
+  immer nur einen Overhaul und schalte andere große Mods vorher aus. Liegt im Paket noch ein eigener
+  Installer (`.bat`), starte ihn nicht zusätzlich: Er kann den ganzen `Mods`-Ordner löschen.
 - **7 Days to Die:** Mods mit eigenem Code laufen nur ohne EAC (Easy Anti-Cheat). Fragt Steam beim
   Starten, wähle den Eintrag mit „without EAC“ (ohne EAC). Fragt Steam nicht: in der Steam-Bibliothek
   Rechtsklick auf das Spiel → *Eigenschaften → Allgemein* und dort in der Auswahlliste den Eintrag

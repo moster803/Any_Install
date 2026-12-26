@@ -111,6 +111,14 @@ func ErrorKind(err error) string {
 	return ""
 }
 
+func freeSpace(dir string) (int64, bool) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil || st.Blocks == 0 {
+		return 0, false
+	}
+	return int64(st.Bavail) * int64(st.Bsize), true
+}
+
 // PickFolder uses zenity or kdialog when available.
 func PickFolder(title string) (string, error) {
 	var cmd *exec.Cmd

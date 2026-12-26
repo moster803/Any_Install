@@ -258,9 +258,28 @@ type dirSource struct {
 	root string
 }
 
-// maxDirEntries keeps scanning of huge folders (a whole game, a photo
-// collection) cheap. Mod folders are far smaller.
-const maxDirEntries = 20000
+// Limits that keep scanning of huge folders (a whole game, a photo
+// collection) cheap. Mod folders are far smaller, except for overhauls of
+// 7 Days to Die with some ten thousand files.
+const (
+	maxDirEntries = 20000
+	maxModEntries = 150000
+)
+
+// DirLimit tells when to stop looking at a folder.
+type DirLimit struct{ n, max int }
+
+// Over counts a file of the folder and reports whether that was too many.
+func (l *DirLimit) Over(name string) bool {
+	if l.max == 0 {
+		l.max = maxDirEntries
+	}
+	if strings.EqualFold(name, "ModInfo.xml") {
+		l.max = maxModEntries
+	}
+	l.n++
+	return l.n > l.max
+}
 
 var errTooBig = errors.New("folder too big")
 
@@ -286,6 +305,7 @@ func linkOrDevice(p string, t fs.FileMode) bool {
 func (d *dirSource) Entries() ([]Entry, error) {
 	base := d.base()
 	out := []Entry{{Name: base, Dir: true}}
+	var limit DirLimit
 	err := filepath.WalkDir(d.root, func(p string, de fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
@@ -311,7 +331,7 @@ func (d *dirSource) Entries() ([]Entry, error) {
 			}
 		}
 		out = append(out, Entry{Name: name, Size: size, Dir: de.IsDir()})
-		if len(out) > maxDirEntries {
+		if limit.Over(de.Name()) {
 			return errTooBig
 		}
 		return nil

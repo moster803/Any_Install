@@ -226,6 +226,25 @@ check("double Enter and double click send one request", { game: "7dtd" }, async 
   same(toggles(), 1, "toggles");
 });
 
+check("a big install shows how far it is", { game: "7dtd" }, async ({ pg }) => {
+  let ended = false, free = 0;
+  await pg.route(/api\/progress/, (r) => r.fulfill({ json: { done: 5.5 * 2 ** 30, total: 12.7 * 2 ** 30 } }));
+  await pg.route(/api\/install$/, async (r) => {
+    if (!free) return r.fulfill({ status: 409, json: { error: "no_space", params: { need: String(12.7 * 2 ** 30), free: String(3 * 2 ** 30), folder: "C:/Mods" } } });
+    await sleep(1800); ended = true; await r.continue();
+  });
+  await pg.click(".btn-go");
+  await pg.waitForSelector(".dialog");
+  has(await text(pg, ".dialog"), "etwa 12,7 GB, frei sind 3 GB", "too little space");
+  free = 1;
+  await pg.click("[data-action=dialog-retry]");
+  await pg.waitForFunction(() => document.querySelector(".progress b")?.textContent);
+  same(ended, false, "the progress came after the install");
+  has(await text(pg, ".progress"), "43 % (5,5 GB von 12,7 GB)", "progress");
+  same(await pg.$eval(".progress", (e) => [e.ariaValueNow, e.querySelector("i").style.width]), ["43", "43%"], "bar");
+  await pg.waitForSelector(".done");
+});
+
 check("a slow answer of another game is dropped", {}, async ({ pg }) => {
   await pg.route(/api\/(scan|installed)\?game=7dtd/, async (r) => { const resp = await r.fetch(); await sleep(700); await r.fulfill({ response: resp }).catch(() => {}); });
   await pg.click('[data-action=pick-game][data-game="7dtd"]');

@@ -44,7 +44,8 @@ func iniLine(line string) (key, value string, ok bool) {
 // MergeIni keeps the layout of the new file but takes the values of keys
 // that also existed in the old file (see ParseIni) in the same section. A
 // key that moved to another section is only recognised if it exists once in
-// both files.
+// both files. A key that is there several times in one section is a list,
+// which stays as it is in the new file.
 func MergeIni(newText string, old map[string]string) string {
 	inOld := map[string]int{} // key -> number of sections that have it
 	for k := range old {
@@ -53,20 +54,24 @@ func MergeIni(newText string, old map[string]string) string {
 		}
 	}
 	lines := strings.Split(newText, "\n")
-	inNew := map[string]int{}
+	inNew := map[string]int{} // by key, and by "[section]key"
+	section := "[]"
 	for _, line := range lines {
-		if k, _, ok := iniLine(line); ok {
+		if name, ok := iniSection(line); ok {
+			section = name
+		} else if k, _, ok := iniLine(line); ok {
 			inNew[k]++
+			inNew[section+k]++
 		}
 	}
-	section := "[]"
+	section = "[]"
 	for i, line := range lines {
 		if name, ok := iniSection(line); ok {
 			section = name
 			continue
 		}
 		k, _, ok := iniLine(line)
-		if !ok {
+		if !ok || inNew[section+k] > 1 {
 			continue
 		}
 		v, found := old[section+k]

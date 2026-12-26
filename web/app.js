@@ -84,12 +84,12 @@
   const game = () => S.state?.games.find((g) => g.id === S.game);
   const loc = () => game()?.location || {};
 
-  function fmtSize(n) {
+  function fmtSize(n, exact) {
     if (!n) return "";
     const units = ["B", "KB", "MB", "GB"];
     let i = 0;
     while (n >= 1024 && i < units.length - 1) { n /= 1024; i++; }
-    const digits = n < 10 && i > 0 ? 1 : 0;
+    const digits = (n < 10 || exact && i === 3) && i > 0 ? 1 : 0;
     return n.toLocaleString(S.lang === "de" ? "de-DE" : "en-GB", { maximumFractionDigits: digits }) + " " + units[i];
   }
   function fmtDate(iso) {
@@ -147,7 +147,8 @@
   // name is always part of the text.
   function errorText(e) {
     const key = "err." + (I18N.de["err." + e.error] ? e.error : "failed");
-    const p = e.params || {};
+    const p = { ...e.params };
+    for (const k of ["need", "free"]) if (p[k]) p[k] = fmtSize(+p[k], 1) || "0 MB";
     if (!p.mod) return t(key, { ...p, mod: "\0" }).replace(/[„“]\0[“”]/g, t("the_file"));
     const named = t(key, { mod: "\0" }).includes("\0");
     return named ? t(key, p) : t("err_with_mod", { mod: p.mod, text: t(key, p) });
@@ -368,6 +369,7 @@
         <h1 class="h1">${esc(t("pick_title"))}</h1><p class="sub">${esc(plural(found.length, "pick_sub_1", "pick_sub"))}</p>${search}</div>
       <div class="tiles">${found.map(tile).join("")}${missing.map(tile).join("")}${refused.map(tile).join("")}</div>
       <p class="sub small">${esc(t("pick_more"))}</p>
+      <p class="sub small">Any Install ${esc(st.version)}</p>
     </div><div></div>`;
   }
 
@@ -783,7 +785,7 @@
   function renderOverlay() {
     let html = "";
     if (S.busy) {
-      html = `<div class="scrim" aria-live="polite"><div class="busy"><div class="spinner"></div><span>${esc(S.busy)}</span>${S.busyHint ? `<small>${esc(S.busyHint)}</small>` : ""}</div></div>`;
+      html = `<div class="scrim" aria-live="polite"><div class="busy"><div class="spinner"></div><span>${esc(S.busy)}</span><div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" hidden><div><i></i></div><b></b></div>${S.busyHint ? `<small>${esc(S.busyHint)}</small>` : ""}</div></div>`;
     } else if (S.dialog || S.folderPanel) {
       html = `<div class="scrim" role="dialog" aria-modal="true"><div class="dialog">${S.dialog ? dialogHTML(S.dialog) : folderHTML()}</div></div>`;
     }
@@ -819,7 +821,7 @@
   // ---------- actions ----------
 
   // Errors that go away by waiting or closing something: offer to try again.
-  const PASSING = ["in_use", "busy", "game_running", "disk_full", "offline"];
+  const PASSING = ["in_use", "busy", "game_running", "disk_full", "no_space", "offline"];
 
   // Runs one action. The page is locked until it is finished, so a double
   // click or a second Enter never sends a request twice.
@@ -846,6 +848,20 @@
     return true;
   }
 
+  // Shows how far a big install is. The page is not drawn anew for that, or
+  // the spinner would start over every time.
+  async function showProgress() {
+    let p;
+    try { p = await api("GET", "/api/progress"); } catch (e) { return; }
+    const box = $overlay.querySelector(".progress");
+    if (!box || p.total < 50 * 1024 * 1024) return;
+    const percent = Math.min(99, Math.floor(100 * p.done / p.total));
+    box.hidden = false;
+    box.setAttribute("aria-valuenow", percent);
+    box.querySelector("i").style.width = percent + "%";
+    box.querySelector("b").textContent = t("progress", { p: percent, done: fmtSize(p.done, 1) || "0 MB", total: fmtSize(p.total, 1) });
+  }
+
   async function install() {
     const items = selectedItems();
     if (!items.length || S.running) return;
@@ -855,7 +871,14 @@
     const total = S.scan.items.filter((it) => paths.has(it.path)).reduce((sum, it) => sum + (it.size || 0), 0);
     S.busyHint = (total > 500 * 1024 * 1024 ? t("big_download", { size: fmtSize(total) }) + " " : "") + t("install_goes_on");
     await run(busy, async () => {
-      const res = await api("POST", "/api/install", { game: S.game, items });
+      // A handheld would fall asleep in the middle of a long install.
+      const awake = await navigator.wakeLock?.request("screen").catch(() => null);
+      const timer = setInterval(showProgress, 1000);
+      let res;
+      try { res = await api("POST", "/api/install", { game: S.game, items }); } finally {
+        clearInterval(timer);
+        awake?.release().catch(() => {});
+      }
       S.result = { ...res, installed: res.installed || [], skipped: res.skipped || [] };
       for (const it of items) {
         const k = selKey(it, it);

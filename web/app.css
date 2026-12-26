@@ -253,6 +253,11 @@ body.dragging::after {
 .dialog details pre { white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--mono); margin: 6px 0 0; }
 .dialog .actions { justify-content: flex-end; }
 .busy { display: grid; justify-items: center; gap: 16px; padding: 28px 36px; background: var(--surface); border-radius: 14px; color: var(--text); font-size: 1.15rem; font-weight: 700; text-align: center; }
+.progress { display: grid; gap: 8px; width: min(420px, 70vw); }
+.progress[hidden] { display: none; }
+.progress > div { height: 12px; border-radius: 6px; background: var(--line); overflow: hidden; }
+.progress i { display: block; height: 100%; width: 0; background: var(--go); transition: width 1s linear; }
+.progress b { font-size: 1rem; font-variant-numeric: tabular-nums; }
 .spinner { width: 54px; height: 54px; border-radius: 50%; border: 5px solid var(--line); border-top-color: var(--go); animation: spin 0.9s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 .toast { position: fixed; left: 50%; bottom: 110px; transform: translateX(-50%); width: max-content; max-width: calc(100vw - 32px); background: var(--raised); color: var(--text); padding: 12px 20px; border-radius: 10px; font-weight: 700; box-shadow: 0 10px 30px rgba(0, 0, 0, .4); z-index: 11; display: flex; gap: 10px; align-items: center; pointer-events: none; }

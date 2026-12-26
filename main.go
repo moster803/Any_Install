@@ -68,6 +68,9 @@ func main() {
 
 	// Already running? Then just show the existing window again.
 	instFile := filepath.Join(dataDir, "instance.json")
+	if v := runningVersion(instFile); v != "" && v != version && !waitForEnd(instFile, v) {
+		return
+	}
 	if inst, ok := running(instFile); ok {
 		log.Printf("already running, process %d", inst.PID)
 		if _, err := window.Open(inst.URL); err != nil {
@@ -105,26 +108,73 @@ func main() {
 	log.Printf("window closed, exiting")
 }
 
-// running checks whether another instance answers.
+// waitForEnd asks the user to close the window of an older (or newer) Any
+// Install, and waits until that is done. Showing its window instead would
+// look as if the new version had changed nothing.
+func waitForEnd(instFile, other string) bool {
+	text := "Any Install %s läuft noch. Wenn du sein Fenster noch siehst, schließe es. Klicke dann hier auf OK. Any Install %s startet danach von selbst.\n\n" +
+		"Any Install %[1]s is still running. If you can still see its window, close it. Then click OK here. Any Install %[2]s starts by itself after that."
+	for range 3 {
+		sys.MessageBox("Any Install", fmt.Sprintf(text, other, version))
+		// It ends some seconds after its window was closed.
+		for range 30 {
+			if v := runningVersion(instFile); v == "" || v == version {
+				return true
+			}
+			time.Sleep(time.Second)
+		}
+	}
+	log.Printf("version %s is still running", other)
+	return false
+}
+
+// runningVersion returns the version of the instance that runs already, or
+// "" if there is none. Unlike a ping, asking for the state does not keep a
+// program alive whose window was just closed.
+func runningVersion(instFile string) string {
+	var st struct {
+		Version string `json:"version"`
+	}
+	_, resp := ask(instFile, "/api/state", 10*time.Second)
+	if resp == nil {
+		return ""
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(resp.Body).Decode(&st) != nil {
+		return ""
+	}
+	return st.Version
+}
+
+// running checks whether another instance answers. That one then waits for
+// the new window.
 func running(instFile string) (instance, bool) {
-	var inst instance
-	b, err := os.ReadFile(instFile)
-	if err != nil || json.Unmarshal(b, &inst) != nil || inst.URL == "" {
-		return inst, false
-	}
-	// The program that runs already has to wait for the new window.
-	req, err := http.NewRequest("GET", withoutToken(inst.URL)+"/api/ping?id="+server.PageOpening, nil)
-	if err != nil {
-		return inst, false
-	}
-	req.Header.Set("X-Token", inst.Token)
-	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Do(req)
-	if err != nil {
+	inst, resp := ask(instFile, "/api/ping?id="+server.PageOpening, 2*time.Second)
+	if resp == nil {
 		return inst, false
 	}
 	resp.Body.Close()
 	return inst, resp.StatusCode == http.StatusOK
+}
+
+// ask sends a request to the instance that wrote instFile. The response is
+// nil if it does not answer.
+func ask(instFile, path string, wait time.Duration) (instance, *http.Response) {
+	var inst instance
+	b, err := os.ReadFile(instFile)
+	if err != nil || json.Unmarshal(b, &inst) != nil || inst.URL == "" {
+		return inst, nil
+	}
+	req, err := http.NewRequest("GET", withoutToken(inst.URL)+path, nil)
+	if err != nil {
+		return inst, nil
+	}
+	req.Header.Set("X-Token", inst.Token)
+	resp, err := (&http.Client{Timeout: wait}).Do(req)
+	if err != nil {
+		return inst, nil
+	}
+	return inst, resp
 }
 
 // withoutToken cuts the access key off a start URL.

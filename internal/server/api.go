@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -547,6 +548,17 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 
 	m := games.Manager(loc)
 	inst := g.Installed(loc, m)
+	// Kept open for all mods of a pack: a solid 7z or rar would otherwise be
+	// unpacked from the beginning again for each of them. markImports moves
+	// downloads, and Windows does not move files that are open.
+	opened := sources{}
+	defer opened.close()
+	if err := s.prepare(g, loc, inst, m.Root, want, opened); err != nil {
+		fail(w, http.StatusConflict, "no_space", err, "folder", err.dir,
+			"need", strconv.FormatInt(err.need, 10), "free", strconv.FormatInt(err.free, 10))
+		return
+	}
+	defer s.progress.set(0)
 	tx, err := m.Begin(g.ID(), "install")
 	if err != nil {
 		fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", want[0].f.Name)
@@ -556,11 +568,6 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	var names []string
 	results := []installResult{}
 	written := targets{}
-	// Kept open for all mods of a pack: a solid 7z or rar would otherwise be
-	// unpacked from the beginning again for each of them. markImports moves
-	// downloads, and Windows does not move files that are open.
-	opened := sources{}
-	defer opened.close()
 	for _, x := range want {
 		// Asked before the install, when it still tells what is replaced.
 		status, before, notes := g.Status(loc, inst, x.f, m)
@@ -641,12 +648,9 @@ func (s *Server) applyMod(tx *install.Tx, g games.Game, x wantedMod, plan instal
 			err = fmt.Errorf("%w: %v", archive.ErrDamaged, r)
 		}
 	}()
-	src := opened[x.src.path]
-	if src == nil {
-		if src, err = archive.Open(x.src.path); err != nil {
-			return err
-		}
-		opened[x.src.path] = src
+	src, err := opened.open(x.src.path)
+	if err != nil {
+		return err
 	}
 	if err := tx.Apply(src, plan); err != nil {
 		return err
@@ -928,12 +932,34 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	forgetVersions(g, loc, rec)
 	s.unmarkImports(g)
 	resp := map[string]any{"ok": true, "action": rec.Action, "mods": rec.Mods}
 	if rec.SavedTo != "" {
 		resp["saved"] = rec.SavedTo
 	}
 	writeJSON(w, resp)
+}
+
+// forgetVersions is for undone installs of Any Install 0.2.0, which did not
+// back up the version numbers it wrote down. An unknown version is better
+// than a wrong one: friends compare them before they play together.
+func forgetVersions(g games.Game, loc games.Location, rec *install.Record) {
+	if rec.Seq != 0 || rec.Action != "install" {
+		return
+	}
+	touched := map[string]bool{}
+	for _, e := range rec.Entries {
+		touched[pathKey(e.Dst)] = true
+	}
+	m := games.Manager(loc)
+	for _, it := range g.Installed(loc, m) {
+		for _, p := range it.Paths {
+			if touched[pathKey(p)] && m.Version(it.ModID) != "" {
+				_ = m.SetVersion(it.ModID, "")
+			}
+		}
+	}
 }
 
 // lastChange returns the newest entry of a game's history, or nil.
@@ -1093,6 +1119,18 @@ func (s *Server) handleCover(w http.ResponseWriter, r *http.Request) {
 
 // sources are the downloads that are open during an installation, by path.
 type sources map[string]archive.Source
+
+func (o sources) open(p string) (archive.Source, error) {
+	if src := o[p]; src != nil {
+		return src, nil
+	}
+	src, err := archive.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	o[p] = src
+	return src, nil
+}
 
 func (o sources) close() {
 	for p, src := range o {

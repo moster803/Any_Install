@@ -52,7 +52,8 @@ type Server struct {
 	cache     downloadCache
 	client    *http.Client
 
-	life lifecycle
+	life     lifecycle
+	progress progress
 }
 
 // New creates a server.
@@ -140,6 +141,7 @@ func (s *Server) handler(addr string) http.Handler {
 		"POST /api/folders":     s.handleFolders,
 		"GET /api/scan":         s.handleScan,
 		"GET /api/installed":    s.handleInstalled,
+		"GET /api/progress":     s.handleProgress,
 		"POST /api/open":        s.handleOpen,
 		"POST /api/launch":      s.handleLaunch,
 		"GET /api/cover/{game}": s.handleCover,

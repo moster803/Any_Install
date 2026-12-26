@@ -82,7 +82,16 @@ func (m *Manager) full(p string) string {
 // writeFileAtomic replaces a file in one step, so it is never half written.
 func writeFileAtomic(p string, data []byte) error {
 	tmp := p + ".tmp"
-	err := os.WriteFile(tmp, data, 0o644)
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	if _, err = f.Write(data); err == nil {
+		err = f.Sync() // or a power cut leaves an empty file under the new name
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
 	if err == nil {
 		w := newPatience()
 		err = w.rename(tmp, p)
@@ -166,6 +175,9 @@ func (m *Manager) load(id string) (Record, bool) {
 		if r, ok = readJournal(filepath.Join(m.dir(id), journalFile)); !ok {
 			return r, false
 		}
+	}
+	if st, err := os.Stat(filepath.Join(m.dir(id), undoneFile)); err == nil && st.Size() > 0 {
+		r.Unfinished = true // the undo was cut off, Recover finishes it
 	}
 	r.ID = id
 	for i := range r.Entries {

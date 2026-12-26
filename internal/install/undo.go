@@ -261,7 +261,11 @@ func (u *undoing) entry(e Entry) error {
 			putBack()
 			return err
 		}
-		os.RemoveAll(backup) // still there after copying to another drive
+		// Still there after copying to another drive. Renamed first, so that
+		// a half deleted backup never counts as one.
+		if osRename(backup, backup+oldSuffix) == nil {
+			os.RemoveAll(backup + oldSuffix)
+		}
 	}
 	u.cleared[e.Dst] = true
 	return nil

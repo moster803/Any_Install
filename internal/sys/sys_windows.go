@@ -168,6 +168,18 @@ func moving(err error) bool {
 	return false
 }
 
+func freeSpace(dir string) (int64, bool) {
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return 0, false
+	}
+	var free, total uint64
+	if err := windows.GetDiskFreeSpaceEx(p, &free, &total, nil); err != nil || total == 0 {
+		return 0, false
+	}
+	return int64(min(free, 1<<62)), true
+}
+
 // PickFolder shows the Windows folder picker. The title and the chosen
 // path travel in ways that no quote, umlaut or code page can break: as an
 // environment variable and as base64.

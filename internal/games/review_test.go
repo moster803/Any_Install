@@ -274,3 +274,39 @@ func TestSimsNumberedFiles(t *testing.T) {
 		t.Errorf("%d of 2 files installed", n)
 	}
 }
+
+// The War3zuk pack brings the game's own Harmony, whose version tells for
+// which version of the game the pack was made.
+func TestSevenDaysPackForOtherGame(t *testing.T) {
+	g := &SevenDays{}
+	mi := func(name, version string) string {
+		return `<xml><Name value="` + name + `"/><DisplayName value="` + name + `"/><Version value="` + version + `"/></xml>`
+	}
+	f := analyze(t, g, "Overhaul.zip", map[string]string{
+		"Mods/0_TFP_Harmony/ModInfo.xml":                        mi("TFP_Harmony", "1.1.1.1"),
+		"Mods/0-XNPCCore/ModInfo.xml":                           mi("0-XNPCCore", "3.5.00"),
+		"Mods/0-XNPCCore/Config/Options/1-NoHumans/ModInfo.xml": mi("1-NoHumans", "3.1"),
+		"Mods/War3zuk AIO Overhaul/ModInfo.xml":                 mi("War3zuk_AIO_Overhaul", "3.5"),
+		"War3zuk Automated Installer.bat":                       "RMDIR /S",
+		"ChangeLog.rtf":                                         "x",
+	})
+	if len(f) != 2 || f[0].Folder != "0-XNPCCore" || f[1].Folder != "War3zuk AIO Overhaul" {
+		t.Fatalf("found %+v", f)
+	}
+	loc := Location{GameDir: t.TempDir()}
+	warned := func() bool {
+		_, _, notes := g.Status(loc, nil, f[1], nil)
+		return len(notes) > 0 && notes[0].Code == "pack_other_game"
+	}
+	if warned() {
+		t.Error("warned although the version of the game is not known")
+	}
+	for version, want := range map[string]bool{"1.1.1.1": false, "1.1.0.4": true} {
+		p := filepath.Join(loc.GameDir, "Mods", "0_TFP_Harmony", "ModInfo.xml")
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(mi("TFP_Harmony", version)), 0o644)
+		if got := warned(); got != want {
+			t.Errorf("game with Harmony %s: warned = %v", version, got)
+		}
+	}
+}

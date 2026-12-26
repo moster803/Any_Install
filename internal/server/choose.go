@@ -63,6 +63,14 @@ func dedupe(items []itemView, same func(a, b itemView, i, j int) bool) []itemVie
 // size, so unless the downloads have the same name, the small files are
 // compared as well.
 func (s *Server) sameContent(g games.Game) func(a, b itemView, i, j int) bool {
+	// For a folder this looks at all of its files, so only once per scan.
+	stamps := map[string]string{}
+	stamp := func(src source) string {
+		if _, ok := stamps[src.path]; !ok {
+			stamps[src.path] = stampOf(src.path, src.info)
+		}
+		return stamps[src.path]
+	}
 	return func(a, b itemView, i, j int) bool {
 		x, y := a.Mods[i], b.Mods[j]
 		if x.print != y.print || (x.Version != y.Version && x.Version != "" && y.Version != "") {
@@ -71,7 +79,7 @@ func (s *Server) sameContent(g games.Game) func(a, b itemView, i, j int) bool {
 		if plainName(a.src) == plainName(b.src) {
 			return true
 		}
-		sx, sy := s.sum(g, a.src, x.Key), s.sum(g, b.src, y.Key)
+		sx, sy := s.sum(g, a.src, stamp(a.src), x.Key), s.sum(g, b.src, stamp(b.src), y.Key)
 		return sx == sy || sx == "" || sy == ""
 	}
 }

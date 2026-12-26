@@ -326,8 +326,8 @@ func TestSevenDaysPackSkipsGameMods(t *testing.T) {
 		t.Errorf("pack mods = %+v, want 0-SCore and BdubsVehicles without the game's Harmony", f)
 	}
 	for _, m := range f {
-		if len(m.Notes) != 1 || m.Notes[0].Code != "game_copy" {
-			t.Errorf("%s: notes = %+v, want the game copy hint", m.ModID, m.Notes)
+		if len(m.Notes) != 0 {
+			t.Errorf("%s: notes = %+v, but the pack has no copy of the game", m.ModID, m.Notes)
 		}
 	}
 	f = analyze(t, g, "Launcher-Copy.zip", map[string]string{

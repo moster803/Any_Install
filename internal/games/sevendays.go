@@ -349,12 +349,20 @@ func (g *SevenDays) Analyze(src archive.Source, entries []archive.Entry) []Found
 	for _, b := range []string{"7daystodie.exe", "7daystodie.x86_64", "assembly-csharp.dll"} {
 		gameCopy = gameCopy || len(bases[b]) > 0
 	}
+	// The version of the game's own mod tells which game a pack is made for.
+	harmony := ""
 	var out []Found
 	for _, root := range roots {
 		// The game already has its own mods; a second copy would be
 		// loaded twice.
-		if strings.HasPrefix(strings.ToLower(path.Base(root)), "0_tfp_") {
-			gameCopy = true
+		if name := path.Base(root); strings.HasPrefix(strings.ToLower(name), "0_tfp_") {
+			if strings.EqualFold(name, harmonyMod) {
+				for _, m := range markers {
+					if dirOf(m) == root {
+						harmony = ParseModInfo(data[m]).Version
+					}
+				}
+			}
 			continue
 		}
 		var mi ModInfo
@@ -405,7 +413,31 @@ func (g *SevenDays) Analyze(src archive.Source, entries []archive.Entry) []Found
 			out[i].Parts = nil
 		}
 	}
+	if harmony != "" {
+		for i := range out {
+			out[i].Parts = append(out[i].Parts, harmonyPart+harmony)
+		}
+	}
 	return out
+}
+
+// harmonyMod is a mod the game brings itself. Every bigger game version has
+// another version of it, and packs often contain the one they were made
+// with. harmonyPart marks that version among the hints for Status.
+const (
+	harmonyMod  = "0_TFP_Harmony"
+	harmonyPart = "harmony "
+)
+
+// otherGame reports whether a pack is made for another version of the game
+// than the installed one, as far as that can be told.
+func otherGame(loc Location, harmony string) bool {
+	b, err := os.ReadFile(filepath.Join(loc.GameDir, "Mods", harmonyMod, "ModInfo.xml"))
+	if loc.GameDir == "" || err != nil {
+		return false
+	}
+	have := ParseModInfo(b).Version
+	return have != "" && CompareVersions(have, harmony) != 0
 }
 
 // withoutCopies drops a mod that is in the download a second time with the
@@ -804,7 +836,11 @@ func (g *SevenDays) Status(loc Location, inst []Installed, f Found, _ *install.M
 		notes = append(notes, note("warn", "needs_eac_off"))
 	}
 	for _, code := range f.Parts {
-		notes = append(notes, note("warn", code))
+		if v, ok := strings.CutPrefix(code, harmonyPart); !ok {
+			notes = append(notes, note("warn", code))
+		} else if otherGame(loc, v) {
+			notes = append([]Note{note("warn", "pack_other_game")}, notes...)
+		}
 	}
 	it := g.match(inst, f)
 	if it == nil {

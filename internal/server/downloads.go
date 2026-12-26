@@ -90,10 +90,6 @@ func (c *downloadCache) keep(sources []source) {
 	}
 }
 
-// maxStampFiles limits how many files of an unpacked folder are looked at.
-// Mods are far smaller; bigger folders are games or photo collections.
-const maxStampFiles = 20000
-
 // stampOf returns a text that changes whenever a download changes. The date
 // of a folder says nothing about the files deeper inside (a pack that is
 // still being unpacked), so all of them count. "" means too many files.
@@ -102,12 +98,13 @@ func stampOf(p string, info os.FileInfo) string {
 		return fmt.Sprintf("%d|%d", info.Size(), info.ModTime().UnixNano())
 	}
 	h := sha256.New()
-	n := 0
+	var limit archive.DirLimit
+	over := false
 	err := filepath.WalkDir(p, func(q string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
-		if n++; n > maxStampFiles {
+		if over = limit.Over(d.Name()); over {
 			return fs.SkipAll
 		}
 		var size, changed int64
@@ -117,7 +114,7 @@ func stampOf(p string, info os.FileInfo) string {
 		fmt.Fprintf(h, "%s|%d|%d\n", q, size, changed)
 		return nil
 	})
-	if err != nil || n > maxStampFiles {
+	if err != nil || over {
 		return ""
 	}
 	return hex.EncodeToString(h.Sum(nil))
@@ -325,13 +322,13 @@ const (
 )
 
 // sum returns a checksum of a mod's small files, or "" when reading them
-// would take too long or fails.
-func (s *Server) sum(g games.Game, src source, key string) (sum string) {
+// would take too long or fails. stamp is the one of src, see stampOf.
+func (s *Server) sum(g games.Game, src source, stamp, key string) (sum string) {
 	if src.imported {
 		s.importsMu.RLock()
 		defer s.importsMu.RUnlock()
 	}
-	d := s.cache.get(src.path, stampOf(src.path, src.info))
+	d := s.cache.get(src.path, stamp)
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	id := g.ID() + "|" + key

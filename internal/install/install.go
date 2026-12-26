@@ -220,6 +220,9 @@ func (tx *Tx) backup(p string) error {
 	if err := tx.add(Entry{Dst: p, Backup: filepath.ToSlash(rel)}); err != nil {
 		return err
 	}
+	// After a power cut the journal must know where the old file is. A
+	// drive that cannot do that is no reason to stop.
+	_ = tx.journal.Sync()
 	return tx.wait.move(p, dst)
 }
 

@@ -24,6 +24,21 @@ var ErrNoPicker = errors.New("no folder picker available")
 // ErrCancelled is returned when the user closes the folder picker.
 var ErrCancelled = errors.New("cancelled")
 
+// FreeSpace returns how many bytes can still be written at p, which need
+// not exist yet. ok is false if the system does not tell.
+func FreeSpace(p string) (free int64, ok bool) {
+	for {
+		if _, err := os.Stat(p); err == nil {
+			return freeSpace(p)
+		}
+		up := filepath.Dir(p)
+		if up == p {
+			return 0, false
+		}
+		p = up
+	}
+}
+
 // demo: "AnyInstall --demo" only pretends to have games, so it must not
 // start real ones.
 func demo() bool { return os.Getenv("ANYINSTALL_DEMO") != "" }
