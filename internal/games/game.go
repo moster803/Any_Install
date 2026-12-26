@@ -3,6 +3,7 @@
 package games
 
 import (
+	"cmp"
 	"errors"
 	"net/http"
 	"os"
@@ -54,6 +55,8 @@ type Found struct {
 	Deps        []string `json:"deps,omitempty"`
 	Unsupported string   `json:"unsupported,omitempty"` // reason code
 	Notes       []Note   `json:"notes,omitempty"`       // hints that only depend on the download
+	// Also lists further mod loaders the same jar works with (Minecraft).
+	Also []LoaderReq `json:"also,omitempty"`
 	// Unsure means the download may as well be for another game, so it is
 	// offered but not ticked.
 	Unsure bool `json:"unsure,omitempty"`
@@ -83,7 +86,11 @@ type Installed struct {
 	MCLabel   string   `json:"mcLabel,omitempty"`
 	Notes     []Note   `json:"notes,omitempty"`
 	Paths     []string `json:"-"` // everything that belongs to the mod
+	files     []string // The Sims 4: the mod files below Paths
+	fresh     bool     // put in by the install that is running
 	Size      int64    `json:"-"`
+	// Also lists further mod loaders the same jar works with (Minecraft).
+	Also []LoaderReq `json:"also,omitempty"`
 }
 
 // Location is where a game and its mods live on this computer.
@@ -237,7 +244,7 @@ var copySuffix = regexp.MustCompile(`\s*\(\d+\)$`)
 func fileBase(p string) string {
 	b := filepath.Base(p)
 	if st, err := os.Stat(p); err != nil || !st.IsDir() {
-		b = strings.TrimSuffix(b, filepath.Ext(b))
+		b = archive.TrimExt(b)
 	}
 	if t := copySuffix.ReplaceAllString(b, ""); t != "" {
 		b = t
@@ -273,66 +280,105 @@ func SafeFolderName(s string) string {
 	if out == "" {
 		out = "Mod"
 	}
+	if archive.IsDevice(out) {
+		out = "_" + out // Windows has no folder "NUL" or "Aux.1"
+	}
 	return out
+}
+
+// preRelease are words that mark a version before the release: 1.2-beta
+// comes before 1.2. Any other text counts as an addition to it ("2.1a",
+// "1.2-hotfix1").
+var preRelease = map[string]bool{
+	"alpha": true, "beta": true, "pre": true, "prerelease": true, "preview": true,
+	"rc": true, "snapshot": true, "nightly": true, "dev": true,
 }
 
 // CompareVersions compares two version strings piece by piece. Numbers
 // are compared as numbers. It returns -1, 0 or 1.
+//
+// Text after a "+" names the build ("0.6.13+mc1.21.1"). It only counts if
+// everything before it is the same.
 func CompareVersions(a, b string) int {
-	pa, pb := versionParts(a), versionParts(b)
-	for i := 0; i < len(pa) || i < len(pb); i++ {
+	mainA, buildA, _ := strings.Cut(a, "+")
+	mainB, buildB, _ := strings.Cut(b, "+")
+	if c := compareParts(versionParts(mainA), versionParts(mainB)); c != 0 {
+		return c
+	}
+	return compareParts(versionParts(buildA), versionParts(buildB))
+}
+
+func compareParts(a, b []string) int {
+	// The numbers at the start first: a missing one counts as 0
+	// ("1.21" == "1.21.0" < "1.21.1"), whatever text follows.
+	na, nb := leadingNumbers(a), leadingNumbers(b)
+	for i := 0; i < na || i < nb; i++ {
+		x, y := "0", "0"
+		if i < na {
+			x = a[i]
+		}
+		if i < nb {
+			y = b[i]
+		}
+		if c := comparePart(x, y); c != 0 {
+			return c
+		}
+	}
+	a, b = a[na:], b[nb:]
+	for i := 0; i < len(a) || i < len(b); i++ {
 		var x, y string
-		if i < len(pa) {
-			x = pa[i]
+		if i < len(a) {
+			x = a[i]
 		}
-		if i < len(pb) {
-			y = pb[i]
+		if i < len(b) {
+			y = b[i]
 		}
-		if x == y {
-			continue
-		}
-		nx, ex := strconv.Atoi(x)
-		ny, ey := strconv.Atoi(y)
-		switch {
-		case ex == nil && ey == nil:
-			if nx < ny {
-				return -1
-			}
-			return 1
-		case x == "":
-			// A missing number counts as 0 ("1.21" == "1.21.0" < "1.21.1"),
-			// and a release is newer than its pre-release ("1.2" > "1.2-beta").
-			if ey == nil {
-				if ny == 0 {
-					continue
-				}
-				return -1
-			}
-			return 1
-		case y == "":
-			if ex == nil {
-				if nx == 0 {
-					continue
-				}
-				return 1
-			}
-			return -1
-		case ex == nil: // number beats text ("1.2.1" > "1.2.beta")
-			return 1
-		case ey == nil:
-			return -1
-		default:
-			if x < y {
-				return -1
-			}
-			return 1
+		if c := comparePart(x, y); c != 0 {
+			return c
 		}
 	}
 	return 0
 }
 
+func leadingNumbers(parts []string) int {
+	for i, p := range parts {
+		if _, err := strconv.Atoi(p); err != nil {
+			return i
+		}
+	}
+	return len(parts)
+}
+
+// comparePart compares one piece of a version. From old to new: a
+// pre-release word, nothing (or 0), other text, a number.
+func comparePart(x, y string) int {
+	rank := func(s string) (rank, n int) {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return 3, n
+		} else if err == nil || s == "" {
+			return 1, 0
+		}
+		if preRelease[s] {
+			return 0, 0
+		}
+		return 2, 0
+	}
+	rx, nx := rank(x)
+	ry, ny := rank(y)
+	switch {
+	case rx != ry:
+		return cmp.Compare(rx, ry)
+	case nx != ny:
+		return cmp.Compare(nx, ny)
+	case rx == 1 || rx == 3:
+		return 0 // "01" is 1, and nothing is 0
+	}
+	return strings.Compare(x, y)
+}
+
 func versionParts(v string) []string {
-	v = strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(v, "v"), "V")))
+	v = strings.ToLower(strings.TrimSpace(v))
+	v = strings.TrimPrefix(v, "v")
 	var parts []string
 	var cur strings.Builder
 	digit := false
@@ -364,12 +410,14 @@ func versionParts(v string) []string {
 	return parts
 }
 
-// versionStatus compares a download with an installed version.
+// versionStatus compares a download with an installed version. A download
+// without a version number counts as installed: nobody can tell whether it
+// is newer, and as an update it would be offered again after every install.
 func versionStatus(have, got string) string {
-	if have == "" || got == "" {
-		if have == got {
-			return StatusInstalled
-		}
+	switch {
+	case got == "":
+		return StatusInstalled
+	case have == "":
 		return StatusUpdate
 	}
 	switch CompareVersions(got, have) {

@@ -6,14 +6,12 @@ package install
 import (
 	"crypto/rand"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
-	"sort"
 	"strings"
 	"time"
 
@@ -94,16 +92,31 @@ type Entry struct {
 	Dst        string `json:"dst"`
 	Backup     string `json:"backup,omitempty"` // relative to the record folder
 	CreatedDir bool   `json:"createdDir,omitempty"`
+	// State is what Dst looked like at the end of the change. If it is
+	// different when the change is undone, the player changed something
+	// there, and it goes to the bin instead of being deleted.
+	State string `json:"state,omitempty"`
 }
 
-// Record describes a finished transaction.
+// Record describes a transaction that can be undone.
 type Record struct {
-	ID      string    `json:"id"`
+	ID string `json:"id"`
+	// Seq is a running number that orders the changes, also when the clock
+	// is set back or two happen in the same second. Records of old versions
+	// have none and count as older.
+	Seq     int       `json:"seq,omitempty"`
 	Game    string    `json:"game"`
-	Action  string    `json:"action"` // "install" or "remove"
+	Action  string    `json:"action"` // "install", "remove" or "repair"
 	Time    time.Time `json:"time"`
 	Mods    []string  `json:"mods"`
 	Entries []Entry   `json:"entries"`
+	// Unfinished: the program was ended in the middle of the change, or a
+	// failed change could not be taken back completely. Undoing it (or
+	// Recover) finishes that.
+	Unfinished bool `json:"unfinished,omitempty"`
+	// SavedTo is set by UndoLast: the folder with the files the player had
+	// changed or added since the change, "" if there were none.
+	SavedTo string `json:"-"`
 }
 
 // Manager keeps the backups of one game.
@@ -124,6 +137,10 @@ var ErrOutside = errors.New("path outside of the game folders")
 // ErrNothingToUndo is returned by UndoLast when there is no backup.
 var ErrNothingToUndo = errors.New("nothing to undo")
 
+// ErrDriveMissing is returned when a folder is a link to a place that does
+// not exist, for example on a drive that is not connected.
+var ErrDriveMissing = errors.New("folder links to a drive that is not connected")
+
 func (m *Manager) check(p string) error {
 	clean := filepath.Clean(p)
 	for _, a := range m.Allowed {
@@ -139,13 +156,16 @@ func (m *Manager) check(p string) error {
 	return fmt.Errorf("%w: %s", ErrOutside, p)
 }
 
-// Tx is a running transaction.
+// Tx is a running transaction. It has to be ended with Commit or Rollback.
 type Tx struct {
 	m       *Manager
 	rec     Record
 	dir     string
 	staging string
 	counter int
+	journal *os.File
+	wait    patience
+	done    bool
 }
 
 func newID() string {
@@ -157,10 +177,18 @@ func newID() string {
 // Begin starts a transaction.
 func (m *Manager) Begin(game, action string) (*Tx, error) {
 	id := newID()
-	tx := &Tx{m: m, rec: Record{ID: id, Game: game, Action: action, Time: time.Now()}}
-	tx.dir = filepath.Join(m.Root, id)
-	tx.staging = filepath.Join(m.Root, ".staging-"+id)
+	tx := &Tx{m: m, rec: Record{ID: id, Seq: 1, Game: game, Action: action, Time: time.Now(), Unfinished: true}, wait: newPatience()}
+	if h := m.History(); len(h) > 0 {
+		tx.rec.Seq = h[0].Seq + 1
+	}
+	tx.dir = m.dir(id)
+	tx.staging = m.staging(id)
 	if err := os.MkdirAll(tx.dir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := tx.startJournal(); err != nil {
+		tx.closeJournal()
+		os.RemoveAll(tx.dir)
 		return nil, err
 	}
 	return tx, nil
@@ -181,11 +209,11 @@ func (tx *Tx) backup(p string) error {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
-	if err := move(p, dst); err != nil {
+	// If moving fails, dst does not exist and undo skips the entry.
+	if err := tx.add(Entry{Dst: p, Backup: filepath.ToSlash(rel)}); err != nil {
 		return err
 	}
-	tx.rec.Entries = append(tx.rec.Entries, Entry{Dst: p, Backup: filepath.ToSlash(rel)})
-	return nil
+	return tx.wait.move(p, dst)
 }
 
 // place moves a staged file or folder to dst, backing up whatever was
@@ -199,15 +227,22 @@ func (tx *Tx) place(staged, dst string) error {
 	if err := tx.mkdirs(filepath.Dir(dst)); err != nil {
 		return err
 	}
-	if _, err := os.Lstat(dst); err == nil {
+	_, err := os.Lstat(dst)
+	switch {
+	case err == nil:
 		// On undo the new content is deleted and this backup is put back.
-		if err := tx.backup(dst); err != nil {
-			return err
-		}
-	} else {
-		tx.rec.Entries = append(tx.rec.Entries, Entry{Dst: dst})
+		err = tx.backup(dst)
+	case os.IsNotExist(err):
+		err = tx.add(Entry{Dst: dst})
 	}
-	return move(staged, dst)
+	if err != nil {
+		return err
+	}
+	copied, err := tx.wait.bring(staged, dst)
+	if copied {
+		os.RemoveAll(staged) // what is left goes with the staging folder
+	}
+	return err
 }
 
 // mkdirs creates missing parent folders and records them, so that undo
@@ -228,10 +263,22 @@ func (tx *Tx) mkdirs(dir string) error {
 		if err := tx.m.check(d); err != nil {
 			return err
 		}
-		if err := os.Mkdir(d, 0o755); err != nil && !os.IsExist(err) {
+		err := os.Mkdir(d, 0o755)
+		if os.IsExist(err) {
+			// Not our folder, so undo must not remove it: a link that leads
+			// nowhere, or someone else was faster.
+			if _, err := os.Stat(d); err != nil {
+				return fmt.Errorf("%w: %s", ErrDriveMissing, d)
+			}
+			continue
+		}
+		if err != nil {
 			return err
 		}
-		tx.rec.Entries = append(tx.rec.Entries, Entry{Dst: d, CreatedDir: true})
+		if err := tx.add(Entry{Dst: d, CreatedDir: true}); err != nil {
+			os.Remove(d)
+			return err
+		}
 	}
 	return nil
 }
@@ -246,8 +293,11 @@ func (tx *Tx) stage() (string, error) {
 func (tx *Tx) Apply(src archive.Source, plan Plan) error {
 	kept := map[string]map[string]string{}
 	for _, ini := range plan.KeepIni {
-		if b, err := os.ReadFile(ini); err == nil {
+		b, err := tx.wait.read(ini)
+		if err == nil {
 			kept[ini] = ParseIni(string(b))
+		} else if !os.IsNotExist(err) {
+			return err
 		}
 	}
 	for _, op := range plan.Ops {
@@ -256,12 +306,15 @@ func (tx *Tx) Apply(src archive.Source, plan Plan) error {
 		}
 	}
 	for ini, old := range kept {
-		b, err := os.ReadFile(ini)
+		b, err := tx.wait.read(ini)
+		if os.IsNotExist(err) {
+			continue // the new version has none
+		}
 		if err != nil {
-			continue
+			return err // going on would reset the player's settings
 		}
 		merged := MergeIni(string(b), old)
-		if err := os.WriteFile(ini, []byte(merged), 0o644); err != nil {
+		if err := tx.wait.try(func() error { return os.WriteFile(ini, []byte(merged), 0o644) }); err != nil {
 			return err
 		}
 	}
@@ -399,160 +452,27 @@ func (tx *Tx) WriteFile(dst string, data []byte) error {
 	return tx.place(staged, dst)
 }
 
-// Commit finishes the transaction and keeps its backup for undo.
+// Commit finishes the transaction and keeps its backup for undo. If that
+// fails, for example because the drive is full, everything is rolled back
+// before the error is returned.
 func (tx *Tx) Commit(mods []string) error {
-	os.RemoveAll(tx.staging)
-	if len(tx.rec.Entries) == 0 {
-		return os.RemoveAll(tx.dir)
+	if tx.done {
+		return errors.New("transaction already ended")
 	}
+	os.RemoveAll(tx.staging)
 	tx.rec.Mods = mods
-	b, err := json.MarshalIndent(tx.rec, "", "  ")
-	if err != nil {
-		return err
+	if len(tx.rec.Entries) > 0 {
+		if err := tx.writeRecord(); err != nil {
+			return errors.Join(err, tx.Rollback())
+		}
 	}
-	if err := os.WriteFile(filepath.Join(tx.dir, "record.json"), b, 0o644); err != nil {
-		return err
+	tx.done = true
+	tx.closeJournal()
+	if len(tx.rec.Entries) == 0 {
+		_ = tx.m.discard(tx.rec.ID)
+		return nil
 	}
+	os.Remove(filepath.Join(tx.dir, journalFile))
 	tx.m.prune()
-	return nil
-}
-
-// Rollback undoes everything this transaction did so far.
-func (tx *Tx) Rollback() error {
-	err := tx.m.undo(tx.dir, tx.rec)
-	os.RemoveAll(tx.staging)
-	os.RemoveAll(tx.dir)
-	return err
-}
-
-// History returns the finished transactions, newest first.
-func (m *Manager) History() []Record {
-	dirs, err := os.ReadDir(m.Root)
-	if err != nil {
-		return nil
-	}
-	var out []Record
-	for _, d := range dirs {
-		if !d.IsDir() || strings.HasPrefix(d.Name(), ".") {
-			continue
-		}
-		b, err := os.ReadFile(filepath.Join(m.Root, d.Name(), "record.json"))
-		if err != nil {
-			continue
-		}
-		var r Record
-		if json.Unmarshal(b, &r) == nil {
-			out = append(out, r)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
-	return out
-}
-
-// UndoLast reverts the newest transaction.
-func (m *Manager) UndoLast() (*Record, error) {
-	h := m.History()
-	if len(h) == 0 {
-		return nil, ErrNothingToUndo
-	}
-	r := h[0]
-	dir := filepath.Join(m.Root, r.ID)
-	if err := m.undo(dir, r); err != nil {
-		return nil, err
-	}
-	return &r, os.RemoveAll(dir)
-}
-
-func (m *Manager) undo(dir string, r Record) error {
-	var firstErr error
-	keep := func(err error) {
-		if err != nil && firstErr == nil {
-			firstErr = err
-		}
-	}
-	for i := len(r.Entries) - 1; i >= 0; i-- {
-		e := r.Entries[i]
-		if err := m.check(e.Dst); err != nil {
-			keep(err)
-			continue
-		}
-		if e.CreatedDir {
-			os.Remove(e.Dst) // only succeeds if empty, which is intended
-			continue
-		}
-		if e.Backup == "" {
-			keep(os.RemoveAll(e.Dst))
-			continue
-		}
-		// A backed-up path: whatever was placed there later in this
-		// transaction has already been removed by the entry after it.
-		if _, err := os.Lstat(e.Dst); err == nil {
-			keep(os.RemoveAll(e.Dst))
-		}
-		if err := os.MkdirAll(filepath.Dir(e.Dst), 0o755); err != nil {
-			keep(err)
-			continue
-		}
-		keep(move(filepath.Join(dir, filepath.FromSlash(e.Backup)), e.Dst))
-	}
-	return firstErr
-}
-
-// prune deletes old backups beyond Keep.
-func (m *Manager) prune() {
-	if m.Keep <= 0 {
-		return
-	}
-	h := m.History()
-	for i := m.Keep; i < len(h); i++ {
-		os.RemoveAll(filepath.Join(m.Root, h[i].ID))
-	}
-}
-
-// move renames src to dst and falls back to copy+delete across drives.
-func move(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
-		return nil
-	}
-	st, err := os.Lstat(src)
-	if err != nil {
-		return err
-	}
-	if st.IsDir() {
-		if err := archive.CopyTree(src, dst); err != nil {
-			os.RemoveAll(dst)
-			return err
-		}
-	} else if err := archive.CopyFile(src, dst); err != nil {
-		os.Remove(dst)
-		return err
-	}
-	return os.RemoveAll(src)
-}
-
-// Move is exported for enabling and disabling mods (moving them between
-// the mods folder and a parking folder).
-func Move(src, dst string) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
-	}
-	if _, err := os.Lstat(dst); err == nil {
-		return fmt.Errorf("%s: %w", dst, fs.ErrExist)
-	}
-	return move(src, dst)
-}
-
-// MoveAll switches a mod on or off: it moves all pairs {from, to} or none.
-// When one move fails, the ones done so far are moved back, so a mod is
-// never half switched off.
-func (m *Manager) MoveAll(moves [][2]string) error {
-	for i, mv := range moves {
-		if err := Move(mv[0], mv[1]); err != nil {
-			for j := i - 1; j >= 0; j-- {
-				_ = Move(moves[j][1], moves[j][0])
-			}
-			return err
-		}
-	}
 	return nil
 }

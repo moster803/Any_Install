@@ -3,6 +3,7 @@ package steam
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -51,7 +52,7 @@ func candidateRoots() []string {
 		if real, err := filepath.EvalSymlinks(r); err == nil {
 			key = real
 		}
-		key = strings.ToLower(filepath.Clean(key))
+		key = foldPath(filepath.Clean(key))
 		if seen[key] {
 			continue
 		}
@@ -103,9 +104,9 @@ func libraries(root string) []string {
 	var out []string
 	for _, l := range libs {
 		clean := filepath.Clean(l)
-		key := strings.ToLower(clean)
+		key := foldPath(clean)
 		if real, err := filepath.EvalSymlinks(clean); err == nil {
-			key = strings.ToLower(real)
+			key = foldPath(real)
 		}
 		if seen[key] || !isSteamRoot(clean) {
 			continue
@@ -116,13 +117,28 @@ func libraries(root string) []string {
 	return out
 }
 
+// foldPath makes paths comparable: only Windows ignores upper and lower
+// case in them.
+func foldPath(p string) string {
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(p)
+	}
+	return p
+}
+
 // Apps lists every installed game in all libraries.
 func (s *Steam) Apps() []App {
 	var apps []App
 	for _, lib := range s.Libraries {
-		matches, _ := filepath.Glob(filepath.Join(lib, "steamapps", "appmanifest_*.acf"))
-		for _, m := range matches {
-			if app, ok := readManifest(lib, m); ok {
+		// Not filepath.Glob: a library path may contain "[" or "]".
+		dir := filepath.Join(lib, "steamapps")
+		ents, _ := os.ReadDir(dir)
+		for _, e := range ents {
+			name := strings.ToLower(e.Name())
+			if !strings.HasPrefix(name, "appmanifest_") || !strings.HasSuffix(name, ".acf") {
+				continue
+			}
+			if app, ok := readManifest(lib, filepath.Join(dir, e.Name())); ok {
 				apps = append(apps, app)
 			}
 		}

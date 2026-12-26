@@ -13,8 +13,8 @@ Drei Spiele kennt Any Install besonders gut:
 | Spiel | Was Any Install kann |
 |---|---|
 | **7 Days to Die** (Steam) | Mods (Ordner mit `ModInfo.xml`) richtig entpacken, egal wie das Archiv gebaut ist. Updates erkennen, falsch entpackte Mods reparieren, Hinweis bei Mods mit eigenem Code (EAC). |
-| **Elden Ring** (Steam) | **Seamless Co-op** installieren und das gemeinsame Passwort setzen, das Passwort bleibt bei Updates erhalten. Dazu der Elden Mod Loader und DLL-Mods. Mods für Mod Engine 2 werden erkannt, aber noch nicht installiert. |
-| **Minecraft Java** | `.jar`-Mods, Ressourcenpakete und Shader. Prüft, ob Mod-Loader und Minecraft-Version passen, und richtet **Fabric mit einem Klick** ein. |
+| **Elden Ring** (Steam) | **Seamless Co-op** installieren und das gemeinsame Passwort setzen, das Passwort bleibt bei Updates erhalten. Dazu der Elden Mod Loader und DLL-Mods. Mods für Mod Engine 2 oder me3 (Mod Engine 3) werden erkannt, aber noch nicht installiert. |
+| **Minecraft Java** | `.jar`-Mods, Ressourcenpakete und Shader. Prüft, ob Mod-Loader und Minecraft-Version passen, und richtet **Fabric mit einem Klick** ein, auch für eine zweite Minecraft-Version. Gemacht für den offiziellen Minecraft Launcher. Ordner von Prism Launcher, MultiMC oder CurseForge lassen sich auch auswählen, den Mod-Loader richtest du dann aber dort ein. |
 
 ## Alle anderen Steam-Spiele
 
@@ -35,9 +35,9 @@ Für einige beliebte Spiele gibt es feste Regeln:
 | **Stardew Valley** | Mods mit `manifest.json` nach `Mods`, auch mehrere Mods in einem Download. Fehlt SMAPI, gibt es den Link dazu. |
 | **RimWorld** | Mods mit `About/About.xml` nach `Mods` |
 | **Mount & Blade II: Bannerlord** | Module mit `SubModule.xml` nach `Modules` |
-| **Euro Truck Simulator 2**, **American Truck Simulator** | `.scs`-Dateien nach `Dokumente/<Spiel>/mod` (unter Linux `~/.local/share/<Spiel>/mod`) |
+| **Euro Truck Simulator 2**, **American Truck Simulator** | `.scs`-Dateien nach `Dokumente/<Spiel>/mod` (unter Linux `~/.local/share/<Spiel>/mod`, auch mit Steam als Flatpak oder Snap) |
 | **Die Sims 4** | `.package`- und `.ts4script`-Dateien nach `Dokumente/Electronic Arts/Die Sims 4/Mods`, im Ordner der Sprache, in der das Spiel läuft |
-| **Cyberpunk 2077** | Mods mit `archive`, `bin`, `r6`, `red4ext` … ins Spielverzeichnis. Any Install merkt sich jede Datei, so lässt sich der Mod als Ganzes aus- und einschalten. |
+| **Cyberpunk 2077** | Mods mit `archive`, `bin`, `r6`, `red4ext` … ins Spielverzeichnis. Any Install merkt sich jede Datei, so lässt sich der Mod als Ganzes aus- und einschalten. Mods für REDmod (Ordner `mods` mit `info.json`) kann es noch nicht installieren. |
 | **Valheim**, **Lethal Company**, **Risk of Rain 2** | erscheinen auch ohne BepInEx, mit Link zum passenden BepInEx-Paket. Das Paket installiert Any Install wie einen Mod. |
 
 **Bei diesen Spielen weiß Any Install nicht, welcher Download zu welchem Spiel gehört.**
@@ -68,8 +68,12 @@ zeigt sie an, mit Knopf zum Kopieren, z. B. `WINEDLLOVERRIDES="winhttp=n,b" %com
 3. Die neuen Mods sind schon angehakt. Auf **„Mods installieren“** klicken, fertig.
 
 Fehlt eine Datei in der Liste, zieh sie einfach ins Fenster oder tippe auf „Datei auswählen“.
+Das geht auch mit einzelnen Mod-Dateien wie `.pak`, `.scs` oder `.package`. Mit dem **×** nimmst
+du sie wieder aus der Liste.
 Pakete mit vielen Mods (z. B. Overhauls wie War3zuk AIO) erscheinen als ein Eintrag. Über
-„Mods anzeigen“ lassen sich einzelne Mods daraus abwählen.
+„Mods anzeigen“ lassen sich einzelne Mods daraus abwählen. Bietet ein Download mehrere
+Varianten desselben Mods an (z. B. „Large“ und „Small“), hakst du die an, die du haben willst.
+Was schon installiert ist, ist nicht angehakt, lässt sich aber noch einmal installieren.
 
 | | |
 |---|---|
@@ -80,12 +84,26 @@ Pakete mit vielen Mods (z. B. Overhauls wie War3zuk AIO) erscheinen als ein Eint
 
 Die fertigen Dateien gibt es auf der [Releases-Seite](../../releases).
 
-**Windows (auch ROG Ally):** `AnyInstall.exe` herunterladen und doppelklicken.
-Beim ersten Start zeigt Windows eventuell „Der Computer wurde durch Windows geschützt“,
-weil die Datei nicht digital signiert ist. Dann auf **„Weitere Informationen“** und
-**„Trotzdem ausführen“** klicken. Das kommt nur einmal. Manche Virenscanner sind bei
-unsignierten Programmen ebenfalls misstrauisch. Der Quellcode liegt hier offen, und die
-Datei wird von GitHub Actions direkt aus diesem Code gebaut.
+**Windows (auch ROG Ally):** `AnyInstall.exe` herunterladen und doppelklicken. Dabei erscheint
+meistens ein blaues Fenster: **„Der Computer wurde durch Windows geschützt“**. So geht es weiter:
+
+1. Auf **„Weitere Informationen“** klicken (der kleine Text unter der Meldung).
+2. Unten auf **„Trotzdem ausführen“** klicken.
+
+Schon der Browser kann beim Herunterladen warnen. In Edge dann neben der Datei auf „…“ klicken und
+auswählen, dass du sie behalten willst.
+
+- **Was das Fenster bedeutet:** Windows kennt die Datei noch nicht. Any Install hat keine
+  bezahlte Signatur. Das Fenster ist **kein Virenfund**. Meldet dagegen dein Virenschutz einen
+  Fund, starte die Datei nicht und frag nach.
+- **Es kann bei jeder neuen Version wiederkommen**, weil jede neue Datei für Windows wieder
+  unbekannt ist.
+- **Es gibt keinen Knopf „Trotzdem ausführen“?** Dann ist wahrscheinlich die *Intelligente
+  App-Steuerung* (Smart App Control) von Windows 11 eingeschaltet. Sie kann das Programm ganz
+  blockieren, eine Ausnahme für einzelne Programme gibt es dort nicht.
+- **Lade Any Install nur von der [Releases-Seite](../../releases) hier herunter**, nicht von
+  anderen Seiten. Der Quellcode liegt offen, und die Datei wird von GitHub Actions direkt aus
+  diesem Code gebaut.
 
 **Linux:** `AnyInstall-linux-x86_64` herunterladen, ausführbar machen und starten:
 
@@ -96,7 +114,8 @@ chmod +x AnyInstall-linux-x86_64
 
 Das Fenster ist ein App-Fenster von Microsoft Edge (unter Windows immer vorhanden) bzw.
 Chromium/Chrome unter Linux. Ohne diese Browser öffnet sich der Standardbrowser.
-Schließt du das Fenster, beendet sich Any Install von selbst.
+Schließt du das Fenster, beendet sich Any Install von selbst. Eine laufende Installation
+bringt es vorher zu Ende.
 
 ### Ausprobieren ohne die Spiele
 
@@ -123,13 +142,27 @@ Ein Spiel in einem ungewöhnlichen Ordner kann man in der Spielauswahl selbst w�
 
 ## Sicherheit
 
-- **Alles lässt sich rückgängig machen.** Bevor etwas ersetzt oder gelöscht wird, kommt es
-  in den Ordner `AnyInstall-Backup` beim Spiel. Die letzten 10 Änderungen pro Spiel werden aufbewahrt.
-- **Ausschalten statt löschen:** Ausgeschaltete Mods landen in `Mods_disabled` (bei Minecraft
-  bekommen sie die Endung `.disabled`) und sind mit einem Klick wieder da.
-- Läuft das Spiel noch, wird nichts verändert.
+- **Installieren, Entfernen und Reparieren lassen sich rückgängig machen.** Bevor etwas ersetzt
+  oder gelöscht wird, kommt es in den Ordner `AnyInstall-Backup` beim Spiel. Die letzten
+  10 Änderungen pro Spiel werden aufbewahrt.
+- **„Rückgängig“ wirft nichts weg, was du seitdem geändert hast.** Hast du zum Beispiel eine
+  Einstellungsdatei des Mods bearbeitet, liegt sie danach in `AnyInstall-Backup/bin`. Dort bleiben
+  die letzten 5 solcher Fälle liegen.
+- **Geht mittendrin der PC aus**, setzt Any Install die angefangene Änderung beim nächsten Start
+  von selbst zurück.
+- **Ohne „Rückgängig“** sind nur zwei Dinge: die Fabric-Einrichtung (das neue Profil kannst du
+  im Minecraft Launcher löschen, und von der Profil-Datei des Launchers bleibt eine Kopie daneben
+  liegen) und das Co-op-Passwort (trag einfach wieder das alte ein).
+- **Ausschalten statt löschen:** Ausgeschaltete Mods landen in `Mods_disabled`. Bei Minecraft und
+  beim Elden Mod Loader bekommt die Datei die Endung `.disabled`. Mit einem Klick sind sie wieder da.
+- Läuft das Spiel noch, wird nichts verändert, auch nicht beim Ein- und Ausschalten von Mods.
+  Das gilt auch für Minecraft.
 - Archive mit Pfaden, die aus dem Zielordner ausbrechen wollen, werden nicht entpackt.
-  Any Install führt nie Dateien aus den Downloads aus und braucht keine Admin-Rechte.
+  Any Install braucht keine Admin-Rechte.
+- **Any Install startet nichts von selbst.** Nur wenn du auf den grünen Start-Knopf drückst, startet
+  es das Spiel. Bei Elden Ring mit Seamless Co-op ist das unter Windows die Datei
+  `ersc_launcher.exe` aus dem heruntergeladenen Mod. Mods können Programme von anderen Leuten
+  enthalten: Lade sie nur von der offiziellen Seite des Mods herunter.
 - Downloads mit Programmen (`.exe`, `.bat`, `.msi` …) werden bei den automatisch erkannten
   Spielen nicht installiert. Bei Spielen mit Anti-Cheat warnt Any Install vor dem Sperr-Risiko.
 - Internet ist nur für die Fabric-Einrichtung nötig. Es werden keine Daten gesammelt.
@@ -142,7 +175,10 @@ im Ordner `AnyInstall-Daten` neben der Programmdatei.
 - **Passt die Mod-Version zum Spiel?** Die Spielversion steht im Hauptmenü. Große Mods wie Overhauls
   gibt es für jede Spielversion einzeln. Pakete mit kompletter Spielkopie für einen Mod-Launcher passen
   nur zu der Spielversion, die im Paket steckt. Any Install weist darauf hin.
-- **7 Days to Die:** Mods mit eigenem Code laufen nur ohne EAC (Easy Anti-Cheat).
+- **7 Days to Die:** Mods mit eigenem Code laufen nur ohne EAC (Easy Anti-Cheat). Fragt Steam beim
+  Starten, wähle den Eintrag mit „without EAC“ (ohne EAC). Fragt Steam nicht: in der Steam-Bibliothek
+  Rechtsklick auf das Spiel → *Eigenschaften → Allgemein* und dort in der Auswahlliste den Eintrag
+  mit „without EAC“ wählen.
 - **7 Days to Die unter Linux:** Große Mods werden für die Windows-Version gemacht. Läuft das Spiel
   nicht stabil, in Steam unter *Eigenschaften → Kompatibilität* Proton einstellen, das Spiel einmal
   starten und die Mods mit Any Install neu installieren.
@@ -151,7 +187,11 @@ im Ordner `AnyInstall-Daten` neben der Programmdatei.
 ## Zusammen spielen
 
 - **Elden Ring:** Beide brauchen dieselbe Seamless-Co-op-Version und dasselbe Passwort.
-  Gestartet wird über den grünen Knopf in Any Install (oder `ersc_launcher.exe`), nicht über Steam.
+  Unter Windows startet ihr über den grünen Knopf in Any Install (oder `ersc_launcher.exe`), nicht
+  über Steam. Unter Linux braucht Steam dafür eine Startoption. Any Install zeigt sie an, mit Knopf
+  zum Kopieren.
+- **Elden Ring normal online spielen:** Schalte vorher den Elden Mod Loader unter „Meine Mods“ aus.
+  Geh mit Mods nie normal online, sonst droht eine Sperre.
 - **Minecraft:** Alle brauchen dieselbe Minecraft-Version und dieselben Mods. Für eine eigene
   Welt übers Internet ohne Server hilft der Mod [e4mc](https://modrinth.com/mod/e4mc).
 - **7 Days to Die:** Wer hostet, braucht alle Mods. Mitspieler brauchen die Mods mit eigenem
@@ -159,11 +199,12 @@ im Ordner `AnyInstall-Daten` neben der Programmdatei.
 
 ## Selbst bauen
 
-Benötigt [Go](https://go.dev) 1.24 oder neuer.
+Benötigt [Go](https://go.dev) 1.27 oder neuer.
 
 ```sh
 go test ./...            # Tests
 go run . --demo          # starten im Demo-Modus
+node scripts/ui-check.mjs  # Oberfläche im Browser prüfen (braucht Node und Playwright)
 scripts/build.sh v0.1.0  # Windows- und Linux-Datei nach dist/
 ```
 
@@ -196,5 +237,12 @@ folder) and knows the rules of Stardew Valley, RimWorld, Bannerlord, Euro Truck 
 American Truck Simulator, The Sims 4 and Cyberpunk 2077. Games that need load orders or
 special tools (Skyrim, Fallout, Baldur's Gate 3, The Witcher 3 …) are deliberately left
 to real mod managers, and Unreal games with anti-cheat are not touched. It is a single
-portable file for Windows and Linux with a German and English interface. Everything it
-changes is backed up and can be undone. Try it without the games: `AnyInstall --demo`.
+portable file for Windows and Linux with a German and English interface. Installing,
+removing and repairing mods is backed up and can be undone. Try it without the games:
+`AnyInstall --demo`.
+
+**Windows shows a blue window** (“Windows protected your PC”)? Click **“More info”**, then
+**“Run anyway”**. It means that Windows does not know the file yet, because Any Install has no
+paid signature. It is not a virus alert, and it can come back with every new version. If
+Smart App Control is turned on in Windows 11, there is no such button and the program may be
+blocked. Only download Any Install from the [releases page](../../releases) of this repository.

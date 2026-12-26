@@ -12,6 +12,7 @@ import (
 	"testing/fstest"
 	"time"
 
+	"github.com/moster803/Any_Install/internal/archive"
 	"github.com/moster803/Any_Install/internal/demo"
 )
 
@@ -257,10 +258,19 @@ func TestScanShowsEachModOnce(t *testing.T) {
 	s, base, env := testServer(t)
 	dl := env["ANYINSTALL_DOWNLOADS"]
 	// The zip unpacked next to itself, and the same zip downloaded twice.
-	mi := `<xml><Name value="NeuesHUD"/><DisplayName value="Neues HUD"/><Version value="1.3"/></xml>`
-	os.MkdirAll(filepath.Join(dl, "NeuesHUD_v1.3", "NeuesHUD"), 0o755)
-	os.WriteFile(filepath.Join(dl, "NeuesHUD_v1.3", "NeuesHUD", "ModInfo.xml"), []byte(mi), 0o644)
-	demo.WriteZip(filepath.Join(dl, "NeuesHUD_v1.3 (1).zip"), map[string]string{"NeuesHUD/ModInfo.xml": mi})
+	zip := filepath.Join(dl, "NeuesHUD_v1.3.zip")
+	src, err := archive.Open(zip)
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = src.Extract("", filepath.Join(dl, "NeuesHUD_v1.3"))
+	src.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := archive.CopyFile(zip, filepath.Join(dl, "NeuesHUD_v1.3 (1).zip")); err != nil {
+		t.Fatal(err)
+	}
 	os.Chtimes(filepath.Join(dl, "NeuesHUD_v1.3 (1).zip"), time.Now().Add(-48*time.Hour), time.Now().Add(-48*time.Hour))
 
 	var scan scanResp
@@ -315,8 +325,8 @@ func TestGenericGames(t *testing.T) {
 	if code := call(t, s, "POST", base+"/api/install", map[string]any{"game": "steam-892970", "items": []map[string]string{{"path": it.Path, "key": it.Mods[0].Key}}}, &res); code != 200 {
 		t.Fatalf("install: %d", code)
 	}
-	// The package's plugins folder becomes BepInEx/plugins/ValheimPlus.
-	plugin := filepath.Join(env["ANYINSTALL_STEAM"], "steamapps", "common", "Valheim", "BepInEx", "plugins", "ValheimPlus", "ValheimPlus.dll")
+	// The package's plugins folder becomes BepInEx/plugins/Azumatt-ValheimPlus.
+	plugin := filepath.Join(env["ANYINSTALL_STEAM"], "steamapps", "common", "Valheim", "BepInEx", "plugins", "Azumatt-ValheimPlus", "ValheimPlus.dll")
 	if _, err := os.Stat(plugin); err != nil {
 		t.Fatalf("plugin not installed: %v", err)
 	}

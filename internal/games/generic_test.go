@@ -221,7 +221,7 @@ func TestGenericBepInExInstall(t *testing.T) {
 	})
 	installGeneric(t, g, loc, "Tree.zip", map[string]string{"BepInEx/plugins/Tree/Tree.dll": "MZ"})
 	installGeneric(t, g, loc, "Loose.dll.zip", map[string]string{"Loose/Loose.dll": "MZ", "Loose/data/x.json": "{}"})
-	exist(t, dir, "BepInEx/plugins/MoreCompany/MoreCompany.dll", "BepInEx/plugins/MoreCompany/manifest.json",
+	exist(t, dir, "BepInEx/plugins/Author-MoreCompany/MoreCompany.dll", "BepInEx/plugins/Author-MoreCompany/manifest.json",
 		"BepInEx/plugins/Configured/Configured.dll", "BepInEx/config/configured.cfg",
 		"BepInEx/plugins/Tree/Tree.dll", "BepInEx/plugins/Loose/Loose.dll", "BepInEx/plugins/Loose/data/x.json")
 
@@ -241,7 +241,7 @@ func TestGenericBepInExInstall(t *testing.T) {
 	if err := g.SetEnabled(loc, mc, false); err != nil {
 		t.Fatal(err)
 	}
-	exist(t, dir, "BepInEx/plugins_disabled/MoreCompany/MoreCompany.dll")
+	exist(t, dir, "BepInEx/plugins_disabled/Author-MoreCompany/MoreCompany.dll")
 	f := analyze(t, g, "Author-MoreCompany-1.9.1.zip", map[string]string{"manifest.json": `{"name":"MoreCompany","version_number":"1.9.1"}`, "MoreCompany.dll": "MZ"})[0]
 	if st, _, notes := g.Status(loc, g.Installed(loc, m), f, m); st != StatusInstalled || len(notes) != 1 || notes[0].Code != "installed_disabled" {
 		t.Errorf("status of the switched off mod: %s %+v", st, notes)
@@ -591,8 +591,8 @@ func TestThunderstoreMetadataStaysOut(t *testing.T) {
 		"manifest.json": `{"name":"Mod","version_number":"1.0.0"}`, "icon.png": "", "README.md": "",
 		"plugins/Mod.dll": "MZ", "config/mod.cfg": "", "assets/x.bundle": "",
 	})
-	exist(t, dir, "BepInEx/plugins/Mod/Mod.dll", "BepInEx/plugins/Mod/assets/x.bundle", "BepInEx/config/mod.cfg")
-	if _, err := os.Stat(filepath.Join(dir, "BepInEx", "plugins", "Mod", "manifest.json")); err == nil {
+	exist(t, dir, "BepInEx/plugins/A-Mod/Mod.dll", "BepInEx/plugins/A-Mod/assets/x.bundle", "BepInEx/config/mod.cfg")
+	if _, err := os.Stat(filepath.Join(dir, "BepInEx", "plugins", "A-Mod", "manifest.json")); err == nil {
 		t.Error("package metadata installed")
 	}
 }

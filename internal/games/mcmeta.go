@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"io"
 	"regexp"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -20,40 +22,76 @@ type JarMeta struct {
 	Version string   // mod version
 	MC      string   // required Minecraft version(s), as written by the mod
 	Deps    []string // other required mods
+	// Also lists further mod loaders the same jar works with, each with its
+	// own requirements. Loader, MC and Deps describe the first one.
+	Also []LoaderReq
 }
+
+// LoaderReq is what a mod jar needs with one mod loader.
+type LoaderReq struct {
+	Loader string   `json:"loader"`
+	MC     string   `json:"mcVersion,omitempty"`
+	Deps   []string `json:"-"`
+}
+
+// loaderReqs joins the fields of a mod with its further loaders. It is
+// empty for a jar whose loader is unknown.
+func loaderReqs(loader, mc string, deps []string, also []LoaderReq) []LoaderReq {
+	if loader == "" {
+		return nil
+	}
+	return append([]LoaderReq{{Loader: loader, MC: mc, Deps: deps}}, also...)
+}
+
+func (f Found) reqs() []LoaderReq      { return loaderReqs(f.Loader, f.MCVersion, f.Deps, f.Also) }
+func (it Installed) reqs() []LoaderReq { return loaderReqs(it.Loader, it.MCVersion, nil, it.Also) }
 
 // jarMetaFiles are the files that identify a mod jar.
 var jarMetaFiles = []string{
 	"fabric.mod.json", "quilt.mod.json",
 	"META-INF/neoforge.mods.toml", "META-INF/mods.toml",
-	"META-INF/MANIFEST.MF",
+	"META-INF/MANIFEST.MF", "mcmod.info",
 }
 
 // ParseJarFiles reads the metadata files of a jar. ok is false if the jar
 // is not a mod.
 func ParseJarFiles(files map[string][]byte) (JarMeta, bool) {
-	if b, ok := files["quilt.mod.json"]; ok {
-		if m, ok := parseQuilt(b); ok {
-			return m, true
-		}
-	}
-	if b, ok := files["fabric.mod.json"]; ok {
-		if m, ok := parseFabric(b); ok {
-			return m, true
-		}
-	}
 	manifest := string(files["META-INF/MANIFEST.MF"])
-	if b, ok := files["META-INF/neoforge.mods.toml"]; ok {
-		if m, ok := parseModsToml(b, "neoforge", manifest); ok {
-			return m, true
+	var found []JarMeta
+	// Fabric comes before Quilt: a jar with both is meant for Fabric users
+	// as well, and Fabric is the loader this program can set up.
+	for _, kind := range []struct {
+		file  string
+		parse func([]byte) (JarMeta, bool)
+	}{
+		{"fabric.mod.json", parseFabric},
+		{"quilt.mod.json", parseQuilt},
+		{"META-INF/neoforge.mods.toml", func(b []byte) (JarMeta, bool) { return parseModsToml(b, "neoforge", manifest) }},
+		{"META-INF/mods.toml", func(b []byte) (JarMeta, bool) { return parseModsToml(b, "forge", manifest) }},
+	} {
+		if b, ok := files[kind.file]; ok {
+			if m, ok := kind.parse(b); ok {
+				found = append(found, m)
+			}
 		}
 	}
-	if b, ok := files["META-INF/mods.toml"]; ok {
-		if m, ok := parseModsToml(b, "forge", manifest); ok {
-			return m, true
+	if len(found) == 0 {
+		// Forge up to Minecraft 1.12.2. Newer jars may still contain this
+		// file, but Forge does not read it there.
+		if b, ok := files["mcmod.info"]; ok {
+			return parseMcmodInfo(b, manifest)
+		}
+		return JarMeta{}, false
+	}
+	m := found[0]
+	seen := map[string]bool{m.Loader: true}
+	for _, o := range found[1:] {
+		if !seen[o.Loader] {
+			seen[o.Loader] = true
+			m.Also = append(m.Also, LoaderReq{Loader: o.Loader, MC: o.MC, Deps: o.Deps})
 		}
 	}
-	return JarMeta{}, false
+	return m, true
 }
 
 // ParseJarBytes reads a jar that is stored inside another archive.
@@ -247,17 +285,86 @@ func parseModsToml(b []byte, loader, manifest string) (JarMeta, bool) {
 		return JarMeta{}, false
 	}
 	if m.Version == "" {
-		for _, line := range strings.Split(manifest, "\n") {
-			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "Implementation-Version:"); ok {
-				m.Version = strings.TrimSpace(v)
-			}
-		}
+		m.Version = manifestVersion(manifest)
 	}
 	if m.Name == "" {
 		m.Name = m.ID
 	}
 	return m, true
 }
+
+func manifestVersion(manifest string) string {
+	version := ""
+	for _, line := range strings.Split(manifest, "\n") {
+		if v, ok := strings.CutPrefix(strings.TrimSpace(line), "Implementation-Version:"); ok {
+			version = strings.TrimSpace(v)
+		}
+	}
+	return version
+}
+
+type mcmodEntry struct {
+	ModID     string `json:"modid"`
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+	MCVersion string `json:"mcversion"`
+}
+
+var mcmodField = regexp.MustCompile(`"(modid|name|version|mcversion)"\s*:\s*"([^"]*)"`)
+
+// parseMcmodInfo reads the mcmod.info of old Forge mods: a list of mods,
+// or an object with the list in "modList". Forge never needed a correct
+// file, so many are broken JSON or hold unfilled placeholders.
+func parseMcmodInfo(b []byte, manifest string) (JarMeta, bool) {
+	var list []mcmodEntry
+	if lenientJSON(b, &list) != nil {
+		var j struct {
+			List []mcmodEntry `json:"modList"`
+		}
+		_ = lenientJSON(b, &j)
+		list = j.List
+	}
+	var e mcmodEntry
+	if len(list) > 0 {
+		e = list[0]
+	} else {
+		// The first value of each field belongs to the first mod.
+		for _, x := range mcmodField.FindAllSubmatch(b, -1) {
+			for name, dst := range map[string]*string{"modid": &e.ModID, "name": &e.Name, "version": &e.Version, "mcversion": &e.MCVersion} {
+				if string(x[1]) == name && *dst == "" {
+					*dst = string(x[2])
+				}
+			}
+		}
+	}
+	id := cleanVersion(e.ModID)
+	// "examplemod" is left over from the template: different mods carry it,
+	// so it must not decide which jar an update replaces.
+	if id == "" || strings.EqualFold(id, "examplemod") {
+		return JarMeta{}, false
+	}
+	m := JarMeta{Loader: "forge", ID: id, Name: cleanVersion(e.Name), Version: cleanVersion(e.Version)}
+	// The Minecraft version is only a remark here. Mods for 1.12 run on
+	// 1.12.2, so a version with two numbers means the whole series.
+	switch v := cleanVersion(e.MCVersion); {
+	case mcSeries.MatchString(v):
+		m.MC = v + ".x"
+	case mcRelease.MatchString(v):
+		m.MC = v
+	}
+	if m.Version == "" {
+		m.Version = manifestVersion(manifest)
+	}
+	if m.Name == "" {
+		m.Name = m.ID
+	}
+	return m, true
+}
+
+var (
+	mcSeries  = regexp.MustCompile(`^1\.\d+$`)
+	mcRelease = regexp.MustCompile(`^1\.\d+\.\d+$`)
+)
 
 // MatchMC reports whether a Minecraft version satisfies a requirement.
 // known is false if the requirement could not be understood (then the mod
@@ -391,25 +498,122 @@ func matchMaven(req, v string) (bool, bool) {
 }
 
 // DescribeMC turns a requirement into a short text for the user, for
-// example "~1.21.1" becomes "1.21.1+" and "[1.20.1,1.21)" "1.20.1 – 1.21".
+// example ">=26.4-" becomes "26.4+", "~1.21.1" "1.21.1 – 1.21.x" and
+// "[1.20.1,1.21)" "1.20.1 – 1.20.x". Alternatives are joined with commas.
 func DescribeMC(req string) string {
 	req = strings.TrimSpace(req)
-	switch {
-	case req == "" || req == "*":
-		return ""
-	case strings.HasPrefix(req, "~") && !strings.ContainsAny(req, " |"):
-		return req[1:] + "+"
-	case strings.HasPrefix(req, ">=") && !strings.ContainsAny(req, " |"):
-		return req[2:] + "+"
-	case strings.HasPrefix(req, "[") && strings.Count(req, "[")+strings.Count(req, "(") == 1:
-		lo, hi, _ := strings.Cut(strings.Trim(req, "[]()"), ",")
-		lo, hi = strings.TrimSpace(lo), strings.TrimSpace(hi)
-		switch {
-		case lo != "" && hi != "":
-			return lo + " – " + hi
-		case lo != "":
-			return lo + "+"
+	var texts []string
+	add := func(s string) {
+		if s != "" && !slices.Contains(texts, s) {
+			texts = append(texts, s)
 		}
 	}
-	return req
+	if strings.HasPrefix(req, "[") || strings.HasPrefix(req, "(") {
+		ranges := mavenRange.FindAllStringSubmatch(req, -1)
+		if len(ranges) == 0 {
+			return req
+		}
+		for _, r := range ranges {
+			lo, hi, comma := strings.Cut(r[2], ",")
+			if !comma {
+				hi = lo
+			}
+			add(describeRange(lo, r[1] == "[", hi, r[3] == "]"))
+		}
+	} else {
+		for _, alt := range strings.Split(req, "||") {
+			add(describeAlternative(strings.TrimSpace(alt)))
+		}
+	}
+	return strings.Join(texts, ", ")
+}
+
+var mavenRange = regexp.MustCompile(`([\[(])([^\[\]()]*)([\])])`)
+
+// describeAlternative describes predicates that all have to be true, like
+// ">=1.21 <1.21.5".
+func describeAlternative(alt string) string {
+	fields := strings.Fields(alt)
+	var lo, hi string
+	loIncl, hiIncl := true, true
+	for _, p := range fields {
+		switch {
+		case p == "*":
+		case strings.HasPrefix(p, ">="):
+			lo, loIncl = p[2:], true
+		case strings.HasPrefix(p, "<="):
+			hi, hiIncl = p[2:], true
+		case strings.HasPrefix(p, ">"):
+			lo, loIncl = p[1:], false
+		case strings.HasPrefix(p, "<"):
+			hi, hiIncl = p[1:], false
+		case strings.HasPrefix(p, "~"):
+			lo, hi, loIncl, hiIncl = p[1:], bump(p[1:], 1), true, false
+		case strings.HasPrefix(p, "^"):
+			lo, hi, loIncl, hiIncl = p[1:], bump(p[1:], 0), true, false
+		case len(fields) > 1:
+			return alt // an unusual mix, better shown as it is
+		case strings.HasSuffix(p, ".*") || strings.HasSuffix(p, ".X"):
+			return p[:len(p)-1] + "x"
+		default:
+			lo = strings.TrimPrefix(p, "=")
+			hi = lo
+		}
+	}
+	return describeRange(lo, loIncl, hi, hiIncl)
+}
+
+func describeRange(lo string, loIncl bool, hi string, hiIncl bool) string {
+	// "1.21-" is Fabric's way to include the test versions of 1.21.
+	lo = strings.TrimSuffix(strings.TrimSpace(lo), "-")
+	hi = strings.TrimSuffix(strings.TrimSpace(hi), "-")
+	last := hi // the last version that fits, if it is known
+	if !hiIncl {
+		last = versionBefore(hi)
+	}
+	from, open := lo, lo+"+"
+	if !loIncl {
+		from, open = "> "+lo, "> "+lo
+	}
+	switch {
+	case lo == "" && hi == "":
+		return ""
+	case lo == "" && last == "":
+		return "< " + hi
+	case lo == "":
+		return "≤ " + last
+	case hi == "":
+		return open
+	case last == "":
+		return open + " (< " + hi + ")"
+	case last == lo || last == lo+".x":
+		return last
+	}
+	return from + " – " + last
+}
+
+// versionBefore returns the last release before a version: "1.21.4" for
+// "1.21.5" and "1.21.x" for "1.22". It is "" if that is not known.
+func versionBefore(v string) string {
+	parts := strings.Split(v, ".")
+	if len(parts) == 3 && parts[2] == "0" {
+		parts = parts[:2]
+	}
+	last := len(parts) - 1
+	n, err := strconv.Atoi(parts[last])
+	if err != nil || n < 1 || last > 2 {
+		return ""
+	}
+	head := strings.Join(parts[:last], ".")
+	switch {
+	case last == 0:
+		return strconv.Itoa(n-1) + ".x"
+	case last == 1 && n == 1:
+		return "" // before 26.1 came the last 1.21.x
+	case last == 1:
+		return head + "." + strconv.Itoa(n-1) + ".x"
+	case n == 1:
+		return head
+	}
+	return head + "." + strconv.Itoa(n-1)
 }

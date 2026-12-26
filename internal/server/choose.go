@@ -1,0 +1,206 @@
+package server
+
+import (
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+
+	"github.com/moster803/Any_Install/internal/games"
+	"github.com/moster803/Any_Install/internal/install"
+)
+
+// dedupe shows every mod once, even if the download folder holds it more
+// than once: an archive and the folder unpacked from it, or "Mod.zip" and
+// "Mod (1).zip". The downloaded file wins over an unpacked folder, then a
+// dropped-in file, then the newest. Only mods with the same content are
+// merged, and never two of the same download: variants of a mod often
+// share its name and version, and the user has to see them all.
+func dedupe(items []itemView, same func(a, b itemView, i, j int) bool) []itemView {
+	better := func(a, b itemView) bool {
+		if (a.Kind == "dir") != (b.Kind == "dir") {
+			return b.Kind == "dir"
+		}
+		if a.Imported != b.Imported {
+			return a.Imported
+		}
+		return a.Modified.After(b.Modified)
+	}
+	order := make([]int, len(items))
+	for i := range order {
+		order[i] = i
+	}
+	sort.SliceStable(order, func(i, j int) bool { return better(items[order[i]], items[order[j]]) })
+
+	type ref struct{ item, mod int }
+	shown := map[string][]ref{}
+	kept := make([][]modView, len(items))
+	for _, i := range order {
+		for j, m := range items[i].Mods {
+			key := m.Kind + "|" + strings.ToLower(m.ModID)
+			twin := false
+			for _, r := range shown[key] {
+				twin = twin || r.item != i && same(items[r.item], items[i], r.mod, j)
+			}
+			if !twin {
+				shown[key] = append(shown[key], ref{i, j})
+				kept[i] = append(kept[i], m)
+			}
+		}
+	}
+	out := []itemView{} // never nil: the interface expects a list
+	for i, it := range items {
+		if len(kept[i]) > 0 {
+			it.Mods = kept[i]
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+// sameContent reports whether mod i of download a and mod j of download b
+// are the same files. Two variants of a mod can have files of the same
+// size, so unless the downloads have the same name, the small files are
+// compared as well.
+func (s *Server) sameContent(g games.Game) func(a, b itemView, i, j int) bool {
+	return func(a, b itemView, i, j int) bool {
+		x, y := a.Mods[i], b.Mods[j]
+		if x.print != y.print || (x.Version != y.Version && x.Version != "" && y.Version != "") {
+			return false
+		}
+		if plainName(a.src) == plainName(b.src) {
+			return true
+		}
+		sx, sy := s.sum(g, a.src, x.Key), s.sum(g, b.src, y.Key)
+		return sx == sy || sx == "" || sy == ""
+	}
+}
+
+// groupOf joins the versions and variants of a mod, of which only one can
+// be installed.
+func groupOf(f games.Found, p string) string {
+	switch {
+	case f.Group != "":
+		return strings.ToLower(f.Group)
+	case f.ModID != "":
+		return strings.ToLower(f.ModID)
+	}
+	return p + "|" + f.Key
+}
+
+// candidate is one of several mods of the same group.
+type candidate struct {
+	version string
+	src     source
+}
+
+// newest picks the one to install: the highest version, no matter when it
+// was downloaded. A download without a version number wins when it is
+// younger than that. Of several equal ones the first is taken.
+func newest(list []candidate) int {
+	best, noVersion := -1, -1
+	younger := func(a, b int) bool { return list[a].src.info.ModTime().After(list[b].src.info.ModTime()) }
+	for i, c := range list {
+		if c.version == "" {
+			if noVersion < 0 || younger(i, noVersion) {
+				noVersion = i
+			}
+			continue
+		}
+		d := 1
+		if best >= 0 {
+			d = games.CompareVersions(c.version, list[best].version)
+		}
+		if d > 0 || d == 0 && younger(i, best) {
+			best = i
+		}
+	}
+	if best < 0 || noVersion >= 0 && younger(noVersion, best) {
+		return noVersion
+	}
+	return best
+}
+
+// tickNewest leaves only the newest mod of every group ticked. When the
+// newest one is installed already, the others stay unticked too.
+func tickNewest(items []itemView) {
+	groups := map[string][]*modView{}
+	src := map[*modView]source{}
+	// Of equally new variants the installed one wins, so the order counts.
+	for _, status := range []string{games.StatusInstalled, games.StatusUpdate, games.StatusNew} {
+		for i := range items {
+			for j := range items[i].Mods {
+				m := &items[i].Mods[j]
+				if m.Status == status && (m.Checked || status == games.StatusInstalled && !m.blocked) {
+					groups[m.Group] = append(groups[m.Group], m)
+					src[m] = items[i].src
+				}
+			}
+		}
+	}
+	for _, mods := range groups {
+		var cands []candidate
+		for _, m := range mods {
+			cands = append(cands, candidate{m.Version, src[m]})
+		}
+		best := mods[newest(cands)]
+		for _, m := range mods {
+			if m == best || !m.Checked {
+				continue
+			}
+			m.Checked = false
+			if olderThan(m.Version, best.Version) {
+				m.Notes = append(m.Notes, games.Note{Code: "newer_download", Level: "info", Params: map[string]string{"version": best.Version}})
+			}
+		}
+	}
+}
+
+// olderThan compares two version numbers, if there are two.
+func olderThan(a, b string) bool {
+	return a != "" && b != "" && games.CompareVersions(a, b) < 0
+}
+
+// targets remembers what the mods of one install wrote, so that a later
+// one does not replace an earlier one that has the same folder name.
+type targets map[string]bool
+
+func pathKey(p string) string {
+	p = filepath.Clean(p)
+	if runtime.GOOS == "windows" {
+		p = strings.ToLower(p)
+	}
+	return p
+}
+
+// taken reports whether a plan would replace a mod of this install. Single
+// files may be shared (a library that two mods bring), so for them it only
+// counts when nothing else is left of the plan.
+func (t targets) taken(plan install.Plan) bool {
+	files, hit := 0, 0
+	for _, op := range plan.Ops {
+		dst := pathKey(op.Dst)
+		switch op.Kind {
+		case install.ReplaceDir, install.Remove:
+			for p := range t {
+				if p == dst || strings.HasPrefix(p, dst+string(filepath.Separator)) {
+					return true
+				}
+			}
+		case install.PutFile, install.PutSelf:
+			files++
+			if t[dst] {
+				hit++
+			}
+		}
+	}
+	return files > 0 && hit == files
+}
+
+func (t targets) add(plan install.Plan) {
+	for _, op := range plan.Ops {
+		if op.Kind != install.Remove {
+			t[pathKey(op.Dst)] = true
+		}
+	}
+}

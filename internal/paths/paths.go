@@ -87,7 +87,7 @@ func DownloadsDir() string {
 // xdgDownloads reads XDG_DOWNLOAD_DIR from ~/.config/user-dirs.dirs, which
 // is where Linux desktops store the (possibly translated) folder name.
 func xdgDownloads() string {
-	if d := os.Getenv("XDG_DOWNLOAD_DIR"); d != "" {
+	if d := os.Getenv("XDG_DOWNLOAD_DIR"); usable(d) {
 		return d
 	}
 	cfg := os.Getenv("XDG_CONFIG_HOME")
@@ -105,11 +105,17 @@ func xdgDownloads() string {
 		}
 		v := strings.Trim(strings.TrimPrefix(line, "XDG_DOWNLOAD_DIR="), `"`)
 		v = strings.ReplaceAll(v, "$HOME", Home())
-		if v != "" && v != Home() {
+		if usable(v) {
 			return v
 		}
 	}
 	return ""
+}
+
+// usable reports whether an XDG folder is set. The home folder itself, also
+// written as "$HOME/", is the standard's way to say that there is none.
+func usable(dir string) bool {
+	return dir != "" && filepath.Clean(dir) != filepath.Clean(Home())
 }
 
 // DocumentsDir returns the user's documents folder, where some games keep

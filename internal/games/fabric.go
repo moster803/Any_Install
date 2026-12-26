@@ -1,6 +1,7 @@
 package games
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -8,9 +9,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
+	"runtime"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/moster803/Any_Install/internal/sys"
 )
 
 // Fabric is set up the same way the official Fabric installer does it: a
@@ -23,6 +27,20 @@ var launcherProfileFiles = []string{"launcher_profiles.json", "launcher_profiles
 // ErrLauncherNotRun means the Minecraft Launcher has never been started,
 // so there is no profile file to add Fabric to.
 var ErrLauncherNotRun = errors.New("minecraft launcher has not been started yet")
+
+// ErrLauncherRunning means the Minecraft Launcher is open. It keeps its
+// profiles in memory and may overwrite the new one.
+var ErrLauncherRunning = errors.New("minecraft launcher is running")
+
+// ErrOtherLauncher means the game folder belongs to another launcher,
+// where Fabric has to be set up.
+var ErrOtherLauncher = errors.New("mod loaders are set up in the other launcher")
+
+// launcherRunning is a variable so that tests do not depend on the
+// programs running on the computer.
+var launcherRunning = func() bool {
+	return sys.GameRunning(sys.Query{Names: []string{"MinecraftLauncher.exe", "Minecraft.exe", "minecraft-launcher"}})
+}
 
 // ErrNoVersion means no Minecraft version fits the mods.
 var ErrNoVersion = errors.New("no fitting Minecraft version found")
@@ -61,30 +79,59 @@ type gameVersion struct {
 	Stable  bool   `json:"stable"`
 }
 
-var versionToken = regexp.MustCompile(`\d+(?:\.\d+)+`)
-
-// pickMC chooses the Minecraft version to set up for a mod requirement.
-// A version the mod names itself ("~1.21.1" -> 1.21.1) is preferred,
-// because neighbouring versions often break mods even when the range
-// allows them. Otherwise the newest stable version that fits is used.
-func pickMC(req string, versions []gameVersion) string {
-	stable := map[string]bool{}
-	for _, v := range versions {
-		if v.Stable {
-			stable[v.Version] = true
+// pickMC chooses the Minecraft version to set up. In this order it wants
+// a version that suits
+//   - as many of the mods to install as possible (reqs, their requirements)
+//   - as many of the mods that are already there as possible (installed)
+//   - a mod that names it (see namesVersion)
+//   - the player, who has it already (have)
+//
+// and of those the newest one.
+func pickMC(reqs, installed []string, have map[string]bool, versions []gameVersion) string {
+	matching := func(reqs []string, v string) (n int) {
+		for _, r := range reqs {
+			if ok, _ := MatchMC(r, v); ok {
+				n++
+			}
 		}
+		return n
 	}
-	for _, tok := range versionToken.FindAllString(req, -1) {
-		if ok, _ := MatchMC(req, tok); ok && stable[tok] {
-			return tok
-		}
-	}
+	best := ""
+	var score [4]int
 	for _, v := range versions { // newest first
-		if ok, _ := MatchMC(req, v.Version); ok && v.Stable {
-			return v.Version
+		if !v.Stable {
+			continue
+		}
+		s := [4]int{matching(reqs, v.Version), matching(installed, v.Version)}
+		if len(reqs) > 0 && s[0] == 0 {
+			continue
+		}
+		for _, r := range reqs {
+			if namesVersion(r, v.Version) {
+				s[2]++
+			}
+		}
+		if have[v.Version] {
+			s[3] = 1
+		}
+		if best == "" || slices.Compare(s[:], score[:]) > 0 {
+			best, score = v.Version, s
 		}
 	}
-	return ""
+	return best
+}
+
+// namesVersion reports whether a requirement like "~1.21.1" names this
+// version. It allows newer ones too, but up to 1.21 the third number could
+// change enough to break mods, so the named version is the safe choice.
+// Since 26.1 it only counts bug fixes.
+func namesVersion(req, version string) bool {
+	for _, p := range strings.FieldsFunc(req, func(r rune) bool { return r == ' ' || r == '|' }) {
+		if base, ok := strings.CutPrefix(p, "~"); ok && CompareVersions(base, "26") < 0 && CompareVersions(base, version) == 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // FabricResult tells the user which profile to pick in the launcher.
@@ -95,11 +142,16 @@ type FabricResult struct {
 	Loader  string `json:"loader"`
 }
 
-// SetupFabric installs Fabric for the newest stable Minecraft version that
-// satisfies req (a mod's requirement, may be empty), or for mc if given.
+// SetupFabric installs Fabric for the Minecraft version mc. If mc is empty,
+// pickMC chooses one; req then holds the requirements of the mods to
+// install, one per line. A Fabric for another Minecraft version that is
+// already set up stays as it is.
 func (g *Minecraft) SetupFabric(loc Location, client *http.Client, req, mc string) (FabricResult, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
+	}
+	if otherLauncher(loc) {
+		return FabricResult{}, ErrOtherLauncher
 	}
 	var hasProfiles bool
 	for _, f := range launcherProfileFiles {
@@ -108,13 +160,27 @@ func (g *Minecraft) SetupFabric(loc Location, client *http.Client, req, mc strin
 	if !hasProfiles {
 		return FabricResult{}, ErrLauncherNotRun
 	}
+	if launcherRunning() {
+		return FabricResult{}, ErrLauncherRunning
+	}
 
 	if mc == "" {
 		var games []gameVersion
 		if err := fetchJSON(client, "v2/versions/game", &games); err != nil {
 			return FabricResult{}, err
 		}
-		mc = pickMC(req, games)
+		reqs := strings.FieldsFunc(req, func(r rune) bool { return r == '\n' })
+		var installed []string
+		for _, it := range g.Installed(loc, nil) {
+			if it.Enabled && it.Loader == "fabric" {
+				installed = append(installed, it.MCVersion)
+			}
+		}
+		have := map[string]bool{}
+		for _, p := range Profiles(loc.Root) {
+			have[p.MC] = true
+		}
+		mc = pickMC(reqs, installed, have, games)
 		if mc == "" {
 			return FabricResult{}, ErrNoVersion
 		}
@@ -153,40 +219,153 @@ func (g *Minecraft) SetupFabric(loc Location, client *http.Client, req, mc strin
 		return FabricResult{}, err
 	}
 	b, _ := json.Marshal(profile)
-	if err := os.WriteFile(filepath.Join(vdir, id+".json"), b, 0o644); err != nil {
+	if err := replaceFile(filepath.Join(vdir, id+".json"), b); err != nil {
 		return FabricResult{}, err
 	}
 	os.Remove(filepath.Join(vdir, id+".jar"))
 
 	name := "fabric-loader-" + mc
-	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
 	for _, f := range launcherProfileFiles {
-		p := filepath.Join(loc.Root, f)
-		raw, err := os.ReadFile(p)
-		if err != nil {
-			continue
-		}
-		var lp map[string]any
-		if err := json.Unmarshal(raw, &lp); err != nil {
+		if err := addLauncherProfile(filepath.Join(loc.Root, f), name, id); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return FabricResult{}, fmt.Errorf("%s: %w", f, err)
-		}
-		profiles, _ := lp["profiles"].(map[string]any)
-		if profiles == nil {
-			profiles = map[string]any{}
-			lp["profiles"] = profiles
-		}
-		entry, _ := profiles[name].(map[string]any)
-		if entry == nil {
-			entry = map[string]any{"name": name, "type": "custom", "created": now, "icon": "Furnace"}
-			profiles[name] = entry
-		}
-		entry["lastVersionId"] = id
-		entry["lastUsed"] = now
-		out, _ := json.MarshalIndent(lp, "", "  ")
-		if err := os.WriteFile(p, out, 0o644); err != nil {
-			return FabricResult{}, err
 		}
 	}
 	_ = os.MkdirAll(loc.ModsDir, 0o755)
 	return FabricResult{Profile: name, Version: id, MC: mc, Loader: loader}, nil
+}
+
+// addLauncherProfile adds the profile name to a profile file of the
+// Minecraft Launcher or points it to another version. Everything else in
+// the file stays exactly as it is, and the old file is kept as a copy.
+func addLauncherProfile(file, name, versionID string) error {
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	// RawMessage keeps the parts we do not know as they were written.
+	var all, profiles, entry map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &all); err != nil {
+		return err
+	}
+	if p := all["profiles"]; p != nil {
+		if err := json.Unmarshal(p, &profiles); err != nil {
+			return err
+		}
+	}
+	if e := profiles[name]; e != nil {
+		if err := json.Unmarshal(e, &entry); err != nil {
+			return err
+		}
+	}
+	now := time.Now().UTC().Format("2006-01-02T15:04:05.000Z")
+	if entry == nil {
+		entry = map[string]json.RawMessage{
+			"name": quoteJSON(name), "type": quoteJSON("custom"), "created": quoteJSON(now), "icon": quoteJSON("Furnace"),
+		}
+	}
+	entry["lastVersionId"] = quoteJSON(versionID)
+	entry["lastUsed"] = quoteJSON(now)
+	if profiles == nil {
+		profiles = map[string]json.RawMessage{}
+	}
+	if all == nil {
+		all = map[string]json.RawMessage{}
+	}
+	if profiles[name], err = encodeJSON(entry); err != nil {
+		return err
+	}
+	if all["profiles"], err = encodeJSON(profiles); err != nil {
+		return err
+	}
+	out, err := encodeJSON(all)
+	if err != nil {
+		return err
+	}
+	if err := keepCopy(file, raw); err != nil {
+		return err
+	}
+	return replaceFile(file, out)
+}
+
+func quoteJSON(s string) json.RawMessage {
+	b, _ := json.Marshal(s)
+	return b
+}
+
+// encodeJSON is like json.MarshalIndent, but leaves characters like "<" in
+// Java arguments as they are.
+func encodeJSON(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	err := enc.Encode(v)
+	return bytes.TrimSpace(buf.Bytes()), err
+}
+
+const (
+	copySuffixName = ".anyinstall-" // <file>.anyinstall-20261226-153045
+	copiesKept     = 5
+)
+
+// keepCopy saves the old content of a file next to it and deletes the
+// oldest copies.
+func keepCopy(file string, content []byte) error {
+	prefix := filepath.Base(file) + copySuffixName
+	if err := replaceFile(file+copySuffixName+time.Now().Format("20060102-150405"), content); err != nil {
+		return err
+	}
+	ents, err := os.ReadDir(filepath.Dir(file)) // sorted by name, so by time
+	if err != nil {
+		return err
+	}
+	var copies []string
+	for _, e := range ents {
+		if strings.HasPrefix(e.Name(), prefix) && !e.IsDir() {
+			copies = append(copies, filepath.Join(filepath.Dir(file), e.Name()))
+		}
+	}
+	for len(copies) > copiesKept {
+		os.Remove(copies[0])
+		copies = copies[1:]
+	}
+	return nil
+}
+
+// replaceFile writes a file in one step: whatever happens, there is either
+// the old content or the new one.
+func replaceFile(file string, content []byte) error {
+	if p, err := filepath.EvalSymlinks(file); err == nil {
+		file = p // keep a link and change the file it points to
+	}
+	mode := os.FileMode(0o644)
+	if st, err := os.Stat(file); err == nil {
+		mode = st.Mode().Perm()
+	}
+	f, err := os.CreateTemp(filepath.Dir(file), ".anyinstall-*.tmp")
+	if err != nil {
+		return err
+	}
+	_, err = f.Write(content)
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chmod(f.Name(), mode)
+	}
+	// On Windows a virus scanner may hold the file for a moment.
+	for i := 0; err == nil; i++ {
+		if err = os.Rename(f.Name(), file); err == nil {
+			return nil
+		}
+		if i < 10 && runtime.GOOS == "windows" {
+			time.Sleep(100 * time.Millisecond)
+			err = nil
+		}
+	}
+	os.Remove(f.Name())
+	return err
 }

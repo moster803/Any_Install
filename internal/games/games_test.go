@@ -481,17 +481,17 @@ func TestSevenDaysNativeUserDataSandbox(t *testing.T) {
 	home, env := sevenDaysWorld(t, "")
 	sandbox := filepath.Join(home, ".var", "app", "com.valvesoftware.Steam")
 	env.Steam.Root = filepath.Join(sandbox, ".local", "share", "Steam")
-	if got, want := nativeUserData(env), filepath.Join(sandbox, ".local", "share", "7DaysToDie"); got != want {
+	if got, want := nativeUserData(env, "7DaysToDie"), filepath.Join(sandbox, ".local", "share", "7DaysToDie"); got != want {
 		t.Errorf("flatpak: %s, want %s", got, want)
 	}
 	env.Steam.Root = filepath.Join(home, ".local", "share", "Steam")
 	xdg := filepath.Join(home, "data")
 	t.Setenv("XDG_DATA_HOME", xdg)
-	if got := nativeUserData(env); got != filepath.Join(xdg, "7DaysToDie") {
+	if got := nativeUserData(env, "7DaysToDie"); got != filepath.Join(xdg, "7DaysToDie") {
 		t.Errorf("XDG_DATA_HOME before the first start: %s", got)
 	}
 	os.MkdirAll(filepath.Join(home, ".local", "share", "7DaysToDie"), 0o755)
-	if got := nativeUserData(env); got != filepath.Join(home, ".local", "share", "7DaysToDie") {
+	if got := nativeUserData(env, "7DaysToDie"); got != filepath.Join(home, ".local", "share", "7DaysToDie") {
 		t.Errorf("game that ignores XDG_DATA_HOME: %s", got)
 	}
 }

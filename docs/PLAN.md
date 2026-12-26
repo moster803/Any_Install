@@ -133,16 +133,19 @@ Vorschlag: **Go** mit der Oberflächen-Bibliothek **Fyne**.
 der Datei (Ausweichort: Benutzerordner). GitHub Actions baut bei jeder Version
 beide Dateien automatisch.
 
-**Windows-Hinweis:** Die Datei ist nicht signiert. Beim ersten Start zeigt
+**Windows-Hinweis:** Die Datei ist nicht signiert. Beim Start zeigt
 Windows „Der Computer wurde durch Windows geschützt“ → „Weitere Informationen“
-→ „Trotzdem ausführen“. Kommt mit Bild in die Anleitung.
+→ „Trotzdem ausführen“. Das kann bei jeder neuen Version wiederkommen, siehe
+[README](../README.md#herunterladen-und-starten).
 
 ## Sicherheit
 
-- Sicherung vor jedem Überschreiben, deshalb funktioniert „Rückgängig“ immer.
+- Sicherung vor jedem Überschreiben, deshalb lässt sich jede Installation rückgängig machen
+  (nicht die Fabric-Einrichtung und das Co-op-Passwort, siehe [README](../README.md#sicherheit)).
 - Läuft das Spiel noch, bittet das Programm, es erst zu schließen.
 - Schutz vor manipulierten Archiven: keine Datei kann außerhalb des Mods-Ordners landen.
-- Führt nie etwas aus, braucht kein Internet und keine Admin-Rechte, sammelt keine Daten.
+- Führt nichts von selbst aus (nur der Start-Knopf startet das Spiel), braucht Internet nur für die
+  Fabric-Einrichtung und keine Admin-Rechte, sammelt keine Daten.
 - Verständliche Fehlermeldungen plus Protokolldatei zum Weiterschicken.
 
 ## Umsetzung in Etappen

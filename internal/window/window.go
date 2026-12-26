@@ -6,17 +6,32 @@
 package window
 
 import (
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
+	"time"
 
 	"github.com/moster803/Any_Install/internal/sys"
 )
 
+// startTime is how long a browser may take to fail. One that is still
+// running then has opened its window.
+var startTime = 3 * time.Second
+
+// openDefault opens the default browser; tests replace it.
+var openDefault = sys.Open
+
 // Open shows url. It returns the started browser process if it could start
 // one in app mode, or nil if the default browser was used.
+//
+// It waits a moment to see whether the browser really starts: a broken or
+// blocked one ends at once with an error, and the next one is tried. A
+// browser that ends at once without an error is fine. It has handed the
+// address over to the one that is already running.
 func Open(url string) (*exec.Cmd, error) {
 	if os.Getenv("ANYINSTALL_NO_BROWSER") != "" {
 		return nil, nil
@@ -32,15 +47,44 @@ func Open(url string) (*exec.Cmd, error) {
 				continue
 			}
 		}
-		cmd := exec.Command(exe, args(url)...)
-		if err := cmd.Start(); err == nil {
+		cmd := exec.Command(exe, args(url, profileDir(exe))...)
+		err := cmd.Start()
+		if err == nil {
+			ended := make(chan error, 1)
+			go func() { ended <- cmd.Wait() }()
+			select {
+			case err = <-ended:
+			case <-time.After(startTime):
+			}
+		}
+		if err == nil {
 			return cmd, nil
 		}
+		log.Printf("window: %s: %v", exe, err)
 	}
-	return nil, sys.Open(url)
+	return nil, openDefault(url)
 }
 
-func profileDir() string {
+// flatpakExports are the folders with the start scripts of Flatpak apps.
+func flatpakExports() []string {
+	home, _ := os.UserHomeDir()
+	return []string{"/var/lib/flatpak/exports/bin", filepath.Join(home, ".local", "share", "flatpak", "exports", "bin")}
+}
+
+// profileDir returns the folder for the browser's own data, so that the
+// app window is separate from the player's normal browser. Sandboxed
+// browsers on Linux can only use their own folder.
+func profileDir(exe string) string {
+	home, _ := os.UserHomeDir()
+	name := filepath.Base(exe)
+	for _, dir := range flatpakExports() {
+		if filepath.Dir(exe) == dir {
+			return filepath.Join(home, ".var", "app", name, "cache", "AnyInstall", "window")
+		}
+	}
+	if strings.HasPrefix(exe, "/snap/bin/") {
+		return filepath.Join(home, "snap", name, "common", "AnyInstall", "window")
+	}
 	base, err := os.UserCacheDir()
 	if err != nil {
 		base = os.TempDir()
@@ -48,10 +92,10 @@ func profileDir() string {
 	return filepath.Join(base, "AnyInstall", "window")
 }
 
-func args(url string) []string {
+func args(url, profile string) []string {
 	a := []string{
 		"--app=" + url,
-		"--user-data-dir=" + profileDir(),
+		"--user-data-dir=" + profile,
 		"--no-first-run",
 		"--no-default-browser-check",
 		"--disable-features=Translate,msEdgeSidebarV2,msHubApps,msWebAppsSideloadedAppDefaultProfile",
@@ -88,9 +132,15 @@ func candidates() []string {
 		}
 		return out
 	}
-	return []string{
+	out := []string{
 		os.Getenv("ANYINSTALL_BROWSER"),
 		"chromium", "chromium-browser", "google-chrome", "google-chrome-stable",
 		"microsoft-edge", "microsoft-edge-stable", "brave-browser", "brave",
 	}
+	for _, id := range []string{"org.chromium.Chromium", "com.google.Chrome", "com.microsoft.Edge", "com.brave.Browser"} {
+		for _, dir := range flatpakExports() {
+			out = append(out, filepath.Join(dir, id))
+		}
+	}
+	return out
 }

@@ -2,17 +2,31 @@ package install
 
 import "strings"
 
-// ParseIni reads "key = value" lines. Keys are lower case; sections are
-// ignored because the files we handle use unique keys.
+// ParseIni reads "key = value" lines. Keys are lower case. Every value is
+// there twice: under its key alone, and under "[section]key" for files that
+// use the same key in several sections.
 func ParseIni(s string) map[string]string {
 	out := map[string]string{}
+	section := "[]"
 	for _, line := range strings.Split(s, "\n") {
-		k, v, ok := iniLine(line)
-		if ok {
+		if name, ok := iniSection(line); ok {
+			section = name
+		} else if k, v, ok := iniLine(line); ok {
 			out[k] = v
+			out[section+k] = v
 		}
 	}
 	return out
+}
+
+// iniSection returns the lower case header of a line like "[GAMEPLAY]".
+func iniSection(line string) (string, bool) {
+	t := strings.TrimSpace(strings.TrimPrefix(line, "\ufeff"))
+	end := strings.IndexByte(t, ']')
+	if end < 0 || t[0] != '[' {
+		return "", false
+	}
+	return strings.ToLower(t[:end+1]), true
 }
 
 func iniLine(line string) (key, value string, ok bool) {
@@ -28,15 +42,38 @@ func iniLine(line string) (key, value string, ok bool) {
 }
 
 // MergeIni keeps the layout of the new file but takes the values of keys
-// that also existed in the old file.
+// that also existed in the old file (see ParseIni) in the same section. A
+// key that moved to another section is only recognised if it exists once in
+// both files.
 func MergeIni(newText string, old map[string]string) string {
+	inOld := map[string]int{} // key -> number of sections that have it
+	for k := range old {
+		if i := strings.IndexByte(k, ']'); i > 0 && k[0] == '[' {
+			inOld[k[i+1:]]++
+		}
+	}
 	lines := strings.Split(newText, "\n")
+	inNew := map[string]int{}
+	for _, line := range lines {
+		if k, _, ok := iniLine(line); ok {
+			inNew[k]++
+		}
+	}
+	section := "[]"
 	for i, line := range lines {
+		if name, ok := iniSection(line); ok {
+			section = name
+			continue
+		}
 		k, _, ok := iniLine(line)
 		if !ok {
 			continue
 		}
-		if v, found := old[k]; found {
+		v, found := old[section+k]
+		if !found && inOld[k] <= 1 && inNew[k] == 1 {
+			v, found = old[k]
+		}
+		if found {
 			lines[i] = setValue(line, v)
 		}
 	}

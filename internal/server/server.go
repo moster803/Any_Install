@@ -5,10 +5,12 @@
 package server
 
 import (
+	"archive/zip"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"log"
 	"net"
@@ -24,6 +26,7 @@ import (
 	"github.com/moster803/Any_Install/internal/games"
 	"github.com/moster803/Any_Install/internal/install"
 	"github.com/moster803/Any_Install/internal/steam"
+	"github.com/moster803/Any_Install/internal/sys"
 )
 
 // Settings are stored in settings.json in the data folder.
@@ -41,17 +44,15 @@ type Server struct {
 	Download string
 	Token    string
 
-	web      fs.FS
-	mu       sync.Mutex // guards settings
-	opMu     sync.Mutex // one install, removal or undo at a time
-	settings Settings
-	cache    sync.Map // analysis cache
-	client   *http.Client
+	web       fs.FS
+	mu        sync.Mutex   // guards settings
+	opMu      sync.Mutex   // one install, removal or undo at a time
+	importsMu sync.RWMutex // dropped-in files are replaced only while nobody reads them; lock opMu first
+	settings  Settings
+	cache     downloadCache
+	client    *http.Client
 
-	pingMu   sync.Mutex
-	lastPing time.Time
-	byeAt    time.Time
-	pinged   bool
+	life lifecycle
 }
 
 // New creates a server.
@@ -64,7 +65,10 @@ func New(version, dataDir, downloads string, web fs.FS) *Server {
 		web:      web,
 		client:   &http.Client{Timeout: 30 * time.Second},
 	}
+	s.life.start(time.Now())
 	s.loadSettings()
+	s.loadCache()
+	s.cleanImports()
 	return s
 }
 
@@ -94,8 +98,6 @@ func (s *Server) saveSettings() error {
 	return os.WriteFile(s.settingsPath(), b, 0o644)
 }
 
-func (s *Server) importsDir() string { return filepath.Join(s.DataDir, "imports") }
-
 // env collects what the games need to find themselves.
 func (s *Server) env() *games.Env {
 	s.mu.Lock()
@@ -108,6 +110,7 @@ func (s *Server) env() *games.Env {
 }
 
 // Listen starts serving on a random local port and returns the start URL.
+// The URL contains the access key, so it must not be written to the log.
 func (s *Server) Listen(port int) (string, error) {
 	ln, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
 	if err != nil {
@@ -129,26 +132,27 @@ func (s *Server) Listen(port int) (string, error) {
 func (s *Server) handler(addr string) http.Handler {
 	mux := http.NewServeMux()
 	api := map[string]http.HandlerFunc{
-		"GET /api/ping":            s.handlePing,
-		"POST /api/bye":            s.handleBye,
-		"GET /api/state":           s.handleState,
-		"POST /api/settings":       s.handleSettings,
-		"POST /api/game-path":      s.handleGamePath,
-		"POST /api/folders":        s.handleFolders,
-		"GET /api/scan":            s.handleScan,
-		"POST /api/install":        s.handleInstall,
-		"GET /api/installed":       s.handleInstalled,
-		"POST /api/toggle":         s.handleToggle,
-		"POST /api/remove":         s.handleRemove,
-		"POST /api/repair":         s.handleRepair,
-		"POST /api/undo":           s.handleUndo,
-		"POST /api/open":           s.handleOpen,
-		"POST /api/launch":         s.handleLaunch,
-		"POST /api/coop-password":  s.handleCoopPassword,
-		"POST /api/fabric":         s.handleFabric,
-		"POST /api/import":         s.handleImport,
-		"GET /api/cover/{game}":    s.handleCover,
-		"POST /api/forget-imports": s.handleForgetImports,
+		"GET /api/ping":         s.handlePing,
+		"POST /api/bye":         s.handleBye,
+		"GET /api/state":        s.handleState,
+		"POST /api/settings":    s.handleSettings,
+		"POST /api/game-path":   s.handleGamePath,
+		"POST /api/folders":     s.handleFolders,
+		"GET /api/scan":         s.handleScan,
+		"GET /api/installed":    s.handleInstalled,
+		"POST /api/open":        s.handleOpen,
+		"POST /api/launch":      s.handleLaunch,
+		"GET /api/cover/{game}": s.handleCover,
+		// These change files. The program must not end in the middle.
+		"POST /api/install":        s.changing(s.handleInstall),
+		"POST /api/toggle":         s.changing(s.handleToggle),
+		"POST /api/remove":         s.changing(s.handleRemove),
+		"POST /api/repair":         s.changing(s.handleRepair),
+		"POST /api/undo":           s.changing(s.handleUndo),
+		"POST /api/coop-password":  s.changing(s.handleCoopPassword),
+		"POST /api/fabric":         s.changing(s.handleFabric),
+		"POST /api/import":         s.changing(s.handleImport),
+		"POST /api/forget-imports": s.changing(s.handleForgetImports),
 	}
 	for pattern, h := range api {
 		mux.HandleFunc(pattern, h)
@@ -176,40 +180,6 @@ func (s *Server) handler(addr string) http.Handler {
 		}
 		mux.ServeHTTP(w, r)
 	})
-}
-
-// ---------- lifecycle ----------
-
-func (s *Server) handlePing(w http.ResponseWriter, r *http.Request) {
-	s.pingMu.Lock()
-	s.lastPing = time.Now()
-	s.pinged = true
-	s.byeAt = time.Time{}
-	s.pingMu.Unlock()
-	writeJSON(w, map[string]any{"ok": true, "version": s.Version})
-}
-
-func (s *Server) handleBye(w http.ResponseWriter, r *http.Request) {
-	s.pingMu.Lock()
-	s.byeAt = time.Now()
-	s.pingMu.Unlock()
-	w.WriteHeader(http.StatusNoContent)
-}
-
-// ShouldExit reports whether the window is gone: it said goodbye and did
-// not come back (a reload pings again within a second), or it has not
-// pinged for a long time. Minimised windows still ping about once a minute.
-func (s *Server) ShouldExit(started time.Time) bool {
-	s.pingMu.Lock()
-	defer s.pingMu.Unlock()
-	now := time.Now()
-	if !s.byeAt.IsZero() && now.Sub(s.byeAt) > 8*time.Second {
-		return true
-	}
-	if s.pinged && now.Sub(s.lastPing) > 3*time.Minute {
-		return true
-	}
-	return !s.pinged && now.Sub(started) > 3*time.Minute
 }
 
 // ---------- helpers ----------
@@ -253,34 +223,83 @@ func errorCode(err error) string {
 		return "encrypted"
 	case errors.Is(err, archive.ErrUnsafe):
 		return "unsafe"
+	case errors.Is(err, archive.ErrMultiPart):
+		return "multi_part"
+	case errors.Is(err, archive.ErrWrongType):
+		return "wrong_type"
+	case errors.Is(err, archive.ErrDamaged):
+		return "broken"
+	case errors.Is(err, archive.ErrMethod):
+		return "archive_method"
+	case errors.Is(err, install.ErrDriveMissing):
+		return "drive_missing"
 	case errors.Is(err, install.ErrOutside):
 		return "outside"
 	case errors.Is(err, install.ErrNothingToUndo):
 		return "nothing_to_undo"
 	case errors.Is(err, games.ErrLauncherNotRun):
 		return "launcher_not_run"
+	case errors.Is(err, games.ErrLauncherRunning):
+		return "launcher_running"
+	case errors.Is(err, games.ErrOtherLauncher):
+		return "other_launcher"
 	case errors.Is(err, games.ErrOffline):
 		return "offline"
 	case errors.Is(err, games.ErrNoVersion):
 		return "no_version"
 	case errors.Is(err, games.ErrStartGameFirst):
 		return "start_game_first"
+	case errors.Is(err, games.ErrNoCoopLauncher):
+		return "no_coop_launcher"
+	}
+	// in_use, disk_full, permission, read_only, path_too_long
+	if kind := sys.ErrorKind(err); kind != "" {
+		return kind
+	}
+	switch {
 	case errors.Is(err, fs.ErrPermission):
 		return "permission"
 	case errors.Is(err, fs.ErrExist):
 		return "exists"
-	}
-	msg := strings.ToLower(err.Error())
-	switch {
-	case strings.Contains(msg, "not a valid zip"), strings.Contains(msg, "unexpected eof"),
-		strings.Contains(msg, "checksum"), strings.Contains(msg, "corrupt"), strings.Contains(msg, "bad"):
+	case errors.Is(err, zip.ErrFormat), errors.Is(err, zip.ErrChecksum), errors.Is(err, io.ErrUnexpectedEOF):
 		return "broken"
-	case strings.Contains(msg, "being used by another process"), strings.Contains(msg, "access is denied"):
+	}
+	// Only the innermost message counts. The ones around it can contain
+	// paths and names of mods ("Badlands").
+	msg := strings.ToLower(innermost(err).Error())
+	switch {
+	case strings.Contains(msg, "being used by another process"):
 		return "in_use"
 	case strings.Contains(msg, "no space left"), strings.Contains(msg, "not enough space"):
 		return "disk_full"
+	case strings.Contains(msg, "unsupported"):
+		return "failed" // not damaged, just unknown
+	}
+	for _, lib := range []string{"zip:", "sevenzip:", "rardecode:", "lzma:", "flate:", "bzip2", "zstd"} {
+		if strings.HasPrefix(msg, lib) {
+			return "broken"
+		}
 	}
 	return "failed"
+}
+
+// innermost follows the wrapped errors to the first cause.
+func innermost(err error) error {
+	for {
+		var next error
+		switch e := err.(type) {
+		case interface{ Unwrap() error }:
+			next = e.Unwrap()
+		case interface{ Unwrap() []error }:
+			if list := e.Unwrap(); len(list) > 0 {
+				next = list[len(list)-1]
+			}
+		}
+		if next == nil {
+			return err
+		}
+		err = next
+	}
 }
 
 func decode(r *http.Request, v any) error {

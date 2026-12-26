@@ -3,10 +3,11 @@ package server
 import (
 	"errors"
 	"fmt"
-	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"sort"
 	"strings"
@@ -16,6 +17,7 @@ import (
 	"github.com/moster803/Any_Install/internal/archive"
 	"github.com/moster803/Any_Install/internal/games"
 	"github.com/moster803/Any_Install/internal/install"
+	"github.com/moster803/Any_Install/internal/paths"
 	"github.com/moster803/Any_Install/internal/steam"
 	"github.com/moster803/Any_Install/internal/sys"
 )
@@ -111,7 +113,7 @@ func (s *Server) handleGamePath(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "failed", err)
 		return
 	}
-	p := strings.TrimSpace(req.Path)
+	p := typedPath(req.Path)
 	if req.Pick {
 		var err error
 		if p, err = sys.PickFolder(req.Title); err != nil {
@@ -124,7 +126,7 @@ func (s *Server) handleGamePath(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if !req.Reset {
-		if st, err := os.Stat(p); err != nil || !st.IsDir() {
+		if st, err := os.Stat(p); err != nil || !st.IsDir() || !filepath.IsAbs(p) {
 			fail(w, http.StatusBadRequest, "folder_missing", err)
 			return
 		}
@@ -161,7 +163,7 @@ func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "failed", err)
 		return
 	}
-	add := strings.TrimSpace(req.Add)
+	add := typedPath(req.Add)
 	if req.Pick {
 		var err error
 		if add, err = sys.PickFolder(req.Title); err != nil {
@@ -176,7 +178,7 @@ func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if add != "" {
-		if st, err := os.Stat(add); err != nil || !st.IsDir() {
+		if st, err := os.Stat(add); err != nil || !st.IsDir() || !filepath.IsAbs(add) {
 			fail(w, http.StatusBadRequest, "folder_missing", err)
 			return
 		}
@@ -204,6 +206,31 @@ func (s *Server) handleFolders(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"ok": true, "extraFolders": s.settings.ExtraFolders})
 }
 
+var envVariable = regexp.MustCompile(`%([^%/\\]+)%`)
+
+// typedPath tidies up a folder path typed or pasted by the user. "Copy as
+// path" in the Windows Explorer puts it in quotes, and people know paths
+// like %APPDATA%\Game or ~/Games.
+func typedPath(p string) string {
+	p = strings.TrimSpace(strings.Trim(strings.TrimSpace(p), `"'`))
+	if p == "" {
+		return ""
+	}
+	p = envVariable.ReplaceAllStringFunc(p, func(v string) string {
+		if x := os.Getenv(strings.Trim(v, "%")); x != "" {
+			return x
+		}
+		return v
+	})
+	if p == "~" || strings.HasPrefix(p, "~/") || strings.HasPrefix(p, `~\`) {
+		p = paths.Home() + p[1:]
+	}
+	if len(p) == 2 && p[1] == ':' {
+		p += string(filepath.Separator) // "D:" alone is not the drive's top folder
+	}
+	return filepath.Clean(p)
+}
+
 func samePath(a, b string) bool {
 	a, b = filepath.Clean(a), filepath.Clean(b)
 	if runtime.GOOS == "windows" {
@@ -229,6 +256,8 @@ type modView struct {
 	MCVersion        string       `json:"mcVersion,omitempty"`
 	MCLabel          string       `json:"mcLabel,omitempty"`
 	HasCode          bool         `json:"hasCode,omitempty"`
+	// Also lists further loaders the same file supports.
+	Also []games.LoaderReq `json:"also,omitempty"`
 	// Reinstall: the same version is installed already and can be
 	// installed once more. Never ticked by itself.
 	Reinstall bool `json:"reinstall,omitempty"`
@@ -236,6 +265,9 @@ type modView struct {
 	// the same Group only one can be ticked.
 	Variant string `json:"variant,omitempty"`
 	Group   string `json:"group,omitempty"`
+
+	print   string // see analysis.prints
+	blocked bool   // it would not work, see handleScan
 }
 
 type itemView struct {
@@ -247,17 +279,14 @@ type itemView struct {
 	Imported bool      `json:"imported,omitempty"`
 	Mods     []modView `json:"mods,omitempty"`
 	Error    string    `json:"error,omitempty"`
+
+	src source
 }
 
 type source struct {
 	path     string
 	info     os.FileInfo
 	imported bool
-}
-
-type analysis struct {
-	found []games.Found
-	err   string
 }
 
 // folders returns every folder that is searched for downloads.
@@ -307,43 +336,14 @@ func (s *Server) sourceAllowed(p string) bool {
 	return false
 }
 
-func (s *Server) analyze(g games.Game, p string, info os.FileInfo) analysis {
-	key := fmt.Sprintf("%s|%s|%d|%d", g.ID(), p, info.Size(), info.ModTime().UnixNano())
-	if v, ok := s.cache.Load(key); ok {
-		return v.(analysis)
-	}
-	var a analysis
-	src, err := archive.Open(p)
-	if err == nil {
-		var entries []archive.Entry
-		entries, err = src.Entries()
-		if err == nil {
-			a.found = g.Analyze(src, entries)
-		}
-		src.Close()
-	}
-	if err != nil {
-		a.err = errorCode(err)
-		if a.err == "failed" {
-			a.err = "broken"
-		}
-		if info.IsDir() {
-			a.err = "" // big or unreadable folders are simply not mods
-		}
-	}
-	s.cache.Store(key, a)
-	return a
-}
-
 func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 	g, loc, ok := s.gameFor(r.URL.Query().Get("game"))
 	if !ok {
 		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
-	m := games.Manager(loc)
-	inst := g.Installed(loc, m)
 	sources := s.listSources()
+	s.cache.keep(sources)
 	results := make([]analysis, len(sources))
 	var wg sync.WaitGroup
 	sem := make(chan struct{}, 4)
@@ -353,40 +353,59 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 			defer wg.Done()
 			sem <- struct{}{}
 			defer func() { <-sem }()
-			results[i] = s.analyze(g, src.path, src.info)
+			results[i] = s.analyze(g, src)
 		}(i, src)
 	}
 	wg.Wait()
+	items, others := s.compare(g, loc, sources, results)
+	s.saveCache()
+	sortItems(items)
+	items = dedupe(items, s.sameContent(g))
+	tickNewest(items)
+	sortItems(others)
+	writeJSON(w, map[string]any{"items": items, "others": others, "folders": s.folders()[:len(s.folders())-1]})
+}
 
-	items := []itemView{}
-	others := []itemView{}
+// compare checks the downloads against what is installed. No change may
+// run meanwhile, or half of it would be taken for the truth.
+func (s *Server) compare(g games.Game, loc games.Location, sources []source, results []analysis) (items, others []itemView) {
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	m := games.Manager(loc)
+	s.recoverQuietly(g, loc, m)
+	inst := g.Installed(loc, m)
+	items, others = []itemView{}, []itemView{}
 	for i, src := range sources {
 		v := itemView{
 			Path: src.path, File: filepath.Base(src.path), Size: src.info.Size(),
 			Modified: src.info.ModTime(), Imported: src.imported, Kind: kindOf(src),
-			Error: results[i].err,
+			Error: results[i].err, src: src,
 		}
 		if src.info.IsDir() {
 			v.Size = 0
 		}
-		for _, f := range results[i].found {
+		for j, f := range results[i].found {
 			status, iv, notes := g.Status(loc, inst, f, m)
 			if status == games.StatusHidden {
 				continue // not a mod for this game
 			}
 			notes = append(append([]games.Note{}, f.Notes...), notes...)
-			sel := status == games.StatusNew || status == games.StatusUpdate || status == games.StatusOlder
 			// Mods that would not work (wrong Minecraft version, missing
-			// loader) are offered but not ticked.
-			blocked := false
+			// loader) are offered but not ticked, and neither are those the
+			// user has to think about first.
+			blocked, untick := false, f.Unsure
 			for _, n := range notes {
 				blocked = blocked || n.Level == "error"
+				untick = untick || n.Untick
 			}
+			fresh := status == games.StatusNew || status == games.StatusUpdate
+			again := status == games.StatusInstalled
 			v.Mods = append(v.Mods, modView{
 				Key: f.Key, Name: f.Name, ModID: f.ModID, Version: f.Version, Kind: f.Kind, Status: status,
-				InstalledVersion: iv, Notes: notes, Selectable: sel,
-				Checked: (status == games.StatusNew || status == games.StatusUpdate) && !blocked && !f.Unsure,
-				Loader:  f.Loader, MCVersion: f.MCVersion, MCLabel: games.DescribeMC(f.MCVersion), HasCode: f.HasCode,
+				InstalledVersion: iv, Notes: notes, Selectable: fresh || again || status == games.StatusOlder,
+				Checked: fresh && !blocked && !untick, Reinstall: again,
+				Loader: f.Loader, MCVersion: f.MCVersion, MCLabel: games.DescribeMC(f.MCVersion), HasCode: f.HasCode, Also: f.Also,
+				Variant: f.Variant, Group: groupOf(f, src.path), print: results[i].prints[j], blocked: blocked,
 			})
 		}
 		if len(v.Mods) > 0 {
@@ -395,59 +414,15 @@ func (s *Server) handleScan(w http.ResponseWriter, r *http.Request) {
 			others = append(others, v)
 		}
 	}
-	sortItems(items)
-	items = dedupe(items)
-	sortItems(others)
-	writeJSON(w, map[string]any{"items": items, "others": others, "folders": s.folders()[:len(s.folders())-1]})
-}
-
-// dedupe shows every mod once, even if the download folder holds it more
-// than once: an archive and the folder unpacked from it, or "Mod.zip" and
-// "Mod (1).zip". The downloaded file wins over an unpacked folder, then a
-// dropped-in file, then the newest.
-func dedupe(items []itemView) []itemView {
-	type ref struct{ item, mod int }
-	key := func(m modView) string {
-		return m.Kind + "|" + strings.ToLower(m.ModID) + "|" + m.Version + "|" + m.Loader + "|" + m.MCVersion
-	}
-	better := func(a, b itemView) bool {
-		if (a.Kind == "dir") != (b.Kind == "dir") {
-			return b.Kind == "dir"
-		}
-		if a.Imported != b.Imported {
-			return a.Imported
-		}
-		return a.Modified.After(b.Modified)
-	}
-	best := map[string]ref{}
-	for i, it := range items {
-		for j, m := range it.Mods {
-			if r, ok := best[key(m)]; !ok || better(it, items[r.item]) {
-				best[key(m)] = ref{i, j}
-			}
-		}
-	}
-	out := []itemView{} // never nil: the interface expects a list
-	for i, it := range items {
-		var keep []modView
-		for j, m := range it.Mods {
-			if best[key(m)] == (ref{i, j}) {
-				keep = append(keep, m)
-			}
-		}
-		if len(keep) > 0 {
-			it.Mods = keep
-			out = append(out, it)
-		}
-	}
-	return out
+	return items, others
 }
 
 func kindOf(src source) string {
 	if src.info.IsDir() {
 		return "dir"
 	}
-	return strings.TrimPrefix(strings.ToLower(filepath.Ext(src.path)), ".")
+	name := strings.TrimSuffix(strings.ToLower(src.path), ".001") // the first part of "Mod.7z.001"
+	return strings.TrimPrefix(filepath.Ext(name), ".")
 }
 
 func sortItems(items []itemView) {
@@ -466,8 +441,65 @@ type installResult struct {
 	File    string `json:"file"`   // its file name
 	Name    string `json:"name"`
 	Version string `json:"version,omitempty"`
-	Status  string `json:"status"` // status before the install: new, update, older
+	Variant string `json:"variant,omitempty"`
+	Status  string `json:"status"` // status before the install: new, update, older, installed
 	Kind    string `json:"kind"`
+	// Replaced: the mod was there before. Previous is the version it had,
+	// if that is known, and ReplacedMod the name when it was another mod.
+	Replaced    bool   `json:"replaced,omitempty"`
+	Previous    string `json:"previous,omitempty"`
+	ReplacedMod string `json:"replacedMod,omitempty"`
+}
+
+// skippedMod is a mod that was requested but not installed.
+type skippedMod struct {
+	Source  string `json:"source"`
+	File    string `json:"file"`
+	Name    string `json:"name"`
+	Version string `json:"version,omitempty"`
+	Variant string `json:"variant,omitempty"`
+	// Reason is "older_version" when a newer one was requested as well, or
+	// "same_target" when another mod of the request goes to the same place.
+	Reason string `json:"reason"`
+}
+
+func skip(x wantedMod, reason string) skippedMod {
+	return skippedMod{Source: x.src.path, File: filepath.Base(x.src.path), Name: x.f.Name, Version: x.f.Version, Variant: x.f.Variant, Reason: reason}
+}
+
+// wantedMod is a mod the user ticked.
+type wantedMod struct {
+	src source
+	f   games.Found
+}
+
+// onlyNewest drops all but the newest mod of every group: only one can be
+// installed, and it must not depend on the order which one is left.
+func onlyNewest(want []wantedMod) (keep []wantedMod, skipped []skippedMod) {
+	groups := map[string][]int{}
+	for i, x := range want {
+		id := groupOf(x.f, x.src.path)
+		groups[id] = append(groups[id], i)
+	}
+	for i, x := range want {
+		same := groups[groupOf(x.f, x.src.path)]
+		var cands []candidate
+		for _, k := range same {
+			cands = append(cands, candidate{want[k].f.Version, want[k].src})
+		}
+		best := same[newest(cands)]
+		switch y := want[best]; {
+		case i == best:
+			keep = append(keep, x)
+		case x.src.path == y.src.path && x.f.Key == y.f.Key:
+			// the same mod sent twice
+		case olderThan(x.f.Version, y.f.Version):
+			skipped = append(skipped, skip(x, "older_version"))
+		default:
+			skipped = append(skipped, skip(x, "same_target"))
+		}
+	}
+	return keep, skipped
 }
 
 func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
@@ -484,13 +516,8 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	g, loc, ok := s.gameFor(req.Game)
+	g, loc, ok := s.gameToChange(w, req.Game)
 	if !ok {
-		fail(w, http.StatusNotFound, "not_found", nil)
-		return
-	}
-	if games.Running(g, loc) {
-		fail(w, http.StatusConflict, "game_running", nil, "game", g.Name())
 		return
 	}
 	// Checked before the backup folder is created, which may lie in the
@@ -499,102 +526,195 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusConflict, errorCode(err), err)
 		return
 	}
-	m := games.Manager(loc)
-	inst := g.Installed(loc, m)
-	tx, err := m.Begin(g.ID(), "install")
-	if err != nil {
-		fail(w, http.StatusInternalServerError, errorCode(err), err)
-		return
-	}
-	var done []games.Found
-	var results []installResult
-	var installedPaths []string
+	var want []wantedMod
 	for _, it := range req.Items {
 		if !s.sourceAllowed(it.Path) {
-			tx.Rollback()
 			fail(w, http.StatusBadRequest, "failed", fmt.Errorf("source not allowed: %s", it.Path))
 			return
 		}
-		f, plan, err := s.installOne(tx, g, loc, inst, m, it.Path, it.Key)
+		x, err := s.findMod(g, it.Path, it.Key)
 		if err != nil {
-			tx.Rollback()
-			name := f.Name
+			name := x.f.Name
 			if name == "" {
 				name = filepath.Base(it.Path)
 			}
 			fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", name)
 			return
 		}
-		if t, ok := g.(interface {
-			Track(*install.Tx, games.Found, install.Plan) error
-		}); ok {
-			if err := t.Track(tx, f, plan); err != nil {
-				tx.Rollback()
-				fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", f.Name)
-				return
-			}
-		}
-		status, _, _ := g.Status(loc, inst, f, m)
-		results = append(results, installResult{Source: it.Path, File: filepath.Base(it.Path), Name: f.Name, Version: f.Version, Status: status, Kind: f.Kind})
-		done = append(done, f)
-		installedPaths = append(installedPaths, it.Path)
-		inst = g.Installed(loc, m)
+		want = append(want, x)
 	}
-	var names []string
-	for _, f := range done {
-		names = append(names, f.Name)
-	}
-	if err := tx.Commit(names); err != nil {
-		fail(w, http.StatusInternalServerError, errorCode(err), err)
+	want, skipped := onlyNewest(want)
+
+	m := games.Manager(loc)
+	inst := g.Installed(loc, m)
+	tx, err := m.Begin(g.ID(), "install")
+	if err != nil {
+		fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", want[0].f.Name)
 		return
 	}
-	for _, f := range done {
-		if f.Version != "" {
-			_ = m.SetVersion(f.ModID, f.Version)
+	var done []games.Found
+	var names []string
+	results := []installResult{}
+	written := targets{}
+	// Kept open for all mods of a pack: a solid 7z or rar would otherwise be
+	// unpacked from the beginning again for each of them. markImports moves
+	// downloads, and Windows does not move files that are open.
+	opened := sources{}
+	defer opened.close()
+	for _, x := range want {
+		// Asked before the install, when it still tells what is replaced.
+		status, before, notes := g.Status(loc, inst, x.f, m)
+		plan, err := g.Plan(loc, inst, x.f)
+		if err == nil {
+			if written.taken(plan) {
+				skipped = append(skipped, skip(x, "same_target"))
+				continue
+			}
+			err = s.applyMod(tx, g, x, plan, opened)
 		}
-	}
-	// Imported copies are not needed anymore.
-	for _, p := range installedPaths {
-		if samePath(filepath.Dir(p), s.importsDir()) {
-			os.RemoveAll(p)
+		if err != nil {
+			s.abort(w, tx, m, err, x.f.Name)
+			return
 		}
+		written.add(plan)
+		res := installResult{
+			Source: x.src.path, File: filepath.Base(x.src.path), Name: x.f.Name, Version: x.f.Version, Variant: x.f.Variant,
+			Status: status, Kind: x.f.Kind, Replaced: status != games.StatusNew, Previous: before,
+		}
+		for _, n := range notes {
+			if n.Code == "replaces" {
+				res.Replaced, res.ReplacedMod = true, n.Params["mod"]
+			}
+		}
+		results = append(results, res)
+		done = append(done, x.f)
+		names = append(names, x.f.Name)
+		inst = g.Installed(loc, m)
 	}
+	if err := tx.Commit(names); err != nil {
+		s.abort(w, tx, m, err, strings.Join(names, ", "))
+		return
+	}
+	opened.close()
+	s.markImports(g, loc, m, inst, want)
 	writeJSON(w, map[string]any{
 		"installed": results,
+		"skipped":   append([]skippedMod{}, skipped...),
 		"tips":      g.Tips(loc, done),
 		"canLaunch": g.CanLaunch(loc),
 	})
 }
 
-func (s *Server) installOne(tx *install.Tx, g games.Game, loc games.Location, inst []games.Installed, m *install.Manager, p, key string) (games.Found, install.Plan, error) {
-	var plan install.Plan
-	src, err := archive.Open(p)
-	if err != nil {
-		return games.Found{}, plan, err
+// findMod looks up a mod the user ticked in its download.
+func (s *Server) findMod(g games.Game, p, key string) (wantedMod, error) {
+	x := wantedMod{src: source{path: p, imported: samePath(filepath.Dir(p), s.importsDir())}}
+	var err error
+	if x.src.info, err = os.Stat(p); err != nil {
+		return x, err
 	}
-	defer src.Close()
-	entries, err := src.Entries()
-	if err != nil {
-		return games.Found{}, plan, err
+	a := s.analyze(g, x.src)
+	for _, f := range a.found {
+		if f.Key != key {
+			continue
+		}
+		x.f = f
+		if f.Unsupported != "" {
+			return x, fmt.Errorf("unsupported mod: %s", f.Unsupported)
+		}
+		return x, nil
 	}
-	var f games.Found
-	found := false
-	for _, x := range g.Analyze(src, entries) {
-		if x.Key == key {
-			f, found = x, true
-			break
+	if a.cause != nil {
+		if a.err == "broken" {
+			return x, fmt.Errorf("%w: %w", archive.ErrDamaged, a.cause)
+		}
+		return x, a.cause
+	}
+	return x, fmt.Errorf("mod %q not found in %s", key, p)
+}
+
+// applyMod installs one mod as part of tx. The version number goes into the
+// same transaction, so that undo brings back the old one.
+func (s *Server) applyMod(tx *install.Tx, g games.Game, x wantedMod, plan install.Plan, opened sources) (err error) {
+	// See download.read: a broken archive can make the library panic.
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%w: %v", archive.ErrDamaged, r)
+		}
+	}()
+	src := opened[x.src.path]
+	if src == nil {
+		if src, err = archive.Open(x.src.path); err != nil {
+			return err
+		}
+		opened[x.src.path] = src
+	}
+	if err := tx.Apply(src, plan); err != nil {
+		return err
+	}
+	if t, ok := g.(interface {
+		Track(*install.Tx, games.Found, install.Plan) error
+	}); ok {
+		if err := t.Track(tx, x.f, plan); err != nil {
+			return err
 		}
 	}
-	if !found {
-		return games.Found{}, plan, fmt.Errorf("mod %q not found in %s", key, p)
+	return tx.SetVersion(x.f.ModID, x.f.Version)
+}
+
+// abort takes back what a failed operation has done so far and tells the
+// user what went wrong. If taking it back fails as well, that is the more
+// important news: the old files are still in the backup folder.
+func (s *Server) abort(w http.ResponseWriter, tx *install.Tx, m *install.Manager, err error, mod string) {
+	back := tx.Rollback()
+	if back == nil && errors.Is(err, install.ErrIncomplete) {
+		back = err // Commit tried to take it back itself
 	}
-	if f.Unsupported != "" {
-		return f, plan, fmt.Errorf("unsupported mod: %s", f.Unsupported)
+	if back != nil {
+		fail(w, http.StatusInternalServerError, "rollback_failed", fmt.Errorf("%w\nrollback: %w", err, back),
+			"mod", mod, "folder", m.Root, "cause", errorCode(err))
+		return
 	}
-	if plan, err = g.Plan(loc, inst, f); err != nil {
-		return f, plan, err
+	fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", mod)
+}
+
+// recoverAll finishes or takes back what a crash or a power cut has
+// interrupted. The caller holds opMu.
+func recoverAll(m *install.Manager) error {
+	if r, ok := any(m).(interface{ Recover() error }); ok {
+		return r.Recover()
 	}
-	return f, plan, tx.Apply(src, plan)
+	return nil
+}
+
+// recoverQuietly is for requests that only show something: they work
+// without it. Files of a running game are left alone.
+func (s *Server) recoverQuietly(g games.Game, loc games.Location, m *install.Manager) {
+	if games.Running(g, loc) {
+		return
+	}
+	if err := recoverAll(m); err != nil {
+		log.Printf("recover %s: %v", g.ID(), err)
+	}
+}
+
+// gameToChange locates a game whose files are about to be changed. It
+// answers the request itself when that is not possible now. The caller
+// holds opMu.
+func (s *Server) gameToChange(w http.ResponseWriter, id string) (games.Game, games.Location, bool) {
+	g, loc, ok := s.gameFor(id)
+	if !ok {
+		fail(w, http.StatusNotFound, "not_found", nil)
+		return nil, loc, false
+	}
+	if games.Running(g, loc) {
+		fail(w, http.StatusConflict, "game_running", nil, "game", g.Name())
+		return nil, loc, false
+	}
+	if err := recoverAll(games.Manager(loc)); err != nil {
+		fail(w, http.StatusInternalServerError, "recover_failed", err, "game", g.Name(), "folder", loc.Backup, "cause", errorCode(err))
+		return nil, loc, false
+	}
+	return g, loc, true
 }
 
 // ---------- installed mods ----------
@@ -614,7 +734,10 @@ func (s *Server) handleInstalled(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
 	m := games.Manager(loc)
+	s.recoverQuietly(g, loc, m)
 	items := g.Installed(loc, m)
 	if items == nil {
 		items = []games.Installed{}
@@ -625,7 +748,7 @@ func (s *Server) handleInstalled(w http.ResponseWriter, r *http.Request) {
 		"canLaunch": g.CanLaunch(loc),
 	}
 	if h := m.History(); len(h) > 0 {
-		resp["last"] = map[string]any{"time": h[0].Time, "action": h[0].Action, "mods": h[0].Mods}
+		resp["last"] = map[string]any{"time": h[0].Time, "action": h[0].Action, "mods": h[0].Mods, "unfinished": h[0].Unfinished}
 	}
 	switch gg := g.(type) {
 	case *games.EldenRing:
@@ -651,18 +774,30 @@ func (s *Server) handleToggle(w http.ResponseWriter, r *http.Request) {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	g, loc, ok := s.gameFor(req.Game)
+	g, loc, ok := s.gameToChange(w, req.Game)
 	if !ok {
-		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
-	it, ok := s.findInstalled(g, loc, req.ID)
-	if !ok || !it.CanToggle {
+	// A double click asks for the same twice; the second time there is
+	// nothing left to do.
+	already := false
+	for _, it := range g.Installed(loc, games.Manager(loc)) {
+		if it.ID != req.ID || !it.CanToggle {
+			continue
+		}
+		if it.Enabled == req.On {
+			already = true
+			continue
+		}
+		if err := g.SetEnabled(loc, it, req.On); err != nil {
+			fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", it.Name)
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+		return
+	}
+	if !already {
 		fail(w, http.StatusNotFound, "failed", fmt.Errorf("mod %q not found", req.ID))
-		return
-	}
-	if err := g.SetEnabled(loc, it, req.On); err != nil {
-		fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", it.Name)
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})
@@ -676,13 +811,8 @@ func (s *Server) handleRemove(w http.ResponseWriter, r *http.Request) {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	g, loc, ok := s.gameFor(req.Game)
+	g, loc, ok := s.gameToChange(w, req.Game)
 	if !ok {
-		fail(w, http.StatusNotFound, "not_found", nil)
-		return
-	}
-	if games.Running(g, loc) {
-		fail(w, http.StatusConflict, "game_running", nil, "game", g.Name())
 		return
 	}
 	it, ok := s.findInstalled(g, loc, req.ID)
@@ -690,24 +820,38 @@ func (s *Server) handleRemove(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "failed", fmt.Errorf("mod %q not found", req.ID))
 		return
 	}
-	m := games.Manager(loc)
-	tx, err := m.Begin(g.ID(), "remove")
-	if err == nil {
-		var plan install.Plan
-		for _, p := range it.Paths {
-			plan.Ops = append(plan.Ops, install.Op{Kind: install.Remove, Dst: p})
-		}
-		if err = tx.Apply(nil, plan); err != nil {
-			tx.Rollback()
-		} else {
-			err = tx.Commit([]string{it.Name})
-		}
+	var plan install.Plan
+	for _, p := range it.Paths {
+		plan.Ops = append(plan.Ops, install.Op{Kind: install.Remove, Dst: p})
 	}
-	if err != nil {
-		fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", it.Name)
+	if !s.change(w, g, loc, "remove", it.Name, func(tx *install.Tx) error {
+		if err := tx.Apply(nil, plan); err != nil {
+			return err
+		}
+		return tx.SetVersion(it.ModID, "")
+	}) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})
+}
+
+// change runs one small change to an installed mod as a transaction. It
+// answers the request itself when that fails.
+func (s *Server) change(w http.ResponseWriter, g games.Game, loc games.Location, action, mod string, apply func(*install.Tx) error) bool {
+	m := games.Manager(loc)
+	tx, err := m.Begin(g.ID(), action)
+	if err != nil {
+		fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", mod)
+		return false
+	}
+	if err = apply(tx); err == nil {
+		err = tx.Commit([]string{mod})
+	}
+	if err != nil {
+		s.abort(w, tx, m, err, mod)
+		return false
+	}
+	return true
 }
 
 func (s *Server) handleRepair(w http.ResponseWriter, r *http.Request) {
@@ -718,9 +862,12 @@ func (s *Server) handleRepair(w http.ResponseWriter, r *http.Request) {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	g, loc, ok := s.gameFor(req.Game)
-	sd, isSD := g.(*games.SevenDays)
-	if !ok || !isSD {
+	g, loc, ok := s.gameToChange(w, req.Game)
+	if !ok {
+		return
+	}
+	sd, ok := g.(*games.SevenDays)
+	if !ok {
 		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
@@ -741,17 +888,7 @@ func (s *Server) handleRepair(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer src.Close()
-	m := games.Manager(loc)
-	tx, err := m.Begin(g.ID(), "repair")
-	if err == nil {
-		if err = tx.Apply(src, plan); err != nil {
-			tx.Rollback()
-		} else {
-			err = tx.Commit([]string{it.Name})
-		}
-	}
-	if err != nil {
-		fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", it.Name)
+	if !s.change(w, g, loc, "repair", it.Name, func(tx *install.Tx) error { return tx.Apply(src, plan) }) {
 		return
 	}
 	var names []string
@@ -769,21 +906,47 @@ func (s *Server) handleUndo(w http.ResponseWriter, r *http.Request) {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	g, loc, ok := s.gameFor(req.Game)
+	// What the user sees as the last change and wants to undo.
+	last := s.lastChange(req.Game)
+	g, loc, ok := s.gameToChange(w, req.Game)
 	if !ok {
-		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
-	if games.Running(g, loc) {
-		fail(w, http.StatusConflict, "game_running", nil, "game", g.Name())
-		return
+	rec := s.lastChange(req.Game)
+	if last != nil && (rec == nil || rec.ID != last.ID) {
+		// It was an interrupted change, which has just been taken back.
+		// The one before it stays.
+		rec = last
+	} else {
+		var err error
+		if rec, err = games.Manager(loc).UndoLast(); err != nil {
+			mods := ""
+			if last != nil {
+				mods = strings.Join(last.Mods, ", ")
+			}
+			fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", mods)
+			return
+		}
 	}
-	rec, err := games.Manager(loc).UndoLast()
-	if err != nil {
-		fail(w, http.StatusInternalServerError, errorCode(err), err)
-		return
+	s.unmarkImports(g)
+	resp := map[string]any{"ok": true, "action": rec.Action, "mods": rec.Mods}
+	if rec.SavedTo != "" {
+		resp["saved"] = rec.SavedTo
 	}
-	writeJSON(w, map[string]any{"ok": true, "action": rec.Action, "mods": rec.Mods})
+	writeJSON(w, resp)
+}
+
+// lastChange returns the newest entry of a game's history, or nil.
+func (s *Server) lastChange(game string) *install.Record {
+	_, loc, ok := s.gameFor(game)
+	if !ok {
+		return nil
+	}
+	h := games.Manager(loc).History()
+	if len(h) == 0 {
+		return nil
+	}
+	return &h[0]
 }
 
 // ---------- actions ----------
@@ -839,7 +1002,11 @@ func (s *Server) handleLaunch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := g.Launch(loc); err != nil {
-		fail(w, http.StatusInternalServerError, "launch_failed", err)
+		code := "launch_failed"
+		if errors.Is(err, games.ErrNoCoopLauncher) {
+			code = errorCode(err)
+		}
+		fail(w, http.StatusInternalServerError, code, err)
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})
@@ -860,9 +1027,12 @@ func (s *Server) handleCoopPassword(w http.ResponseWriter, r *http.Request) {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	g, loc, ok := s.gameFor("eldenring")
-	er, isER := g.(*games.EldenRing)
-	if !ok || !isER {
+	g, loc, ok := s.gameToChange(w, "eldenring")
+	if !ok {
+		return
+	}
+	er, ok := g.(*games.EldenRing)
+	if !ok {
 		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
@@ -888,9 +1058,12 @@ func (s *Server) handleFabric(w http.ResponseWriter, r *http.Request) {
 	}
 	s.opMu.Lock()
 	defer s.opMu.Unlock()
-	g, loc, ok := s.gameFor("minecraft")
-	mc, isMC := g.(*games.Minecraft)
-	if !ok || !isMC {
+	g, loc, ok := s.gameToChange(w, "minecraft")
+	if !ok {
+		return
+	}
+	mc, ok := g.(*games.Minecraft)
+	if !ok {
 		fail(w, http.StatusNotFound, "not_found", nil)
 		return
 	}
@@ -900,54 +1073,6 @@ func (s *Server) handleFabric(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, res)
-}
-
-// handleImport stores a file dropped onto the window. Browsers do not
-// reveal the original path, so the file is copied into the data folder.
-func (s *Server) handleImport(w http.ResponseWriter, r *http.Request) {
-	name := filepath.Base(filepath.Clean("/" + r.URL.Query().Get("name")))
-	if name == "" || name == "." || name == string(filepath.Separator) || !archive.SupportedExt(name) {
-		fail(w, http.StatusBadRequest, "unsupported_file", nil, "file", name)
-		return
-	}
-	if err := os.MkdirAll(s.importsDir(), 0o755); err != nil {
-		fail(w, http.StatusInternalServerError, errorCode(err), err)
-		return
-	}
-	dst := filepath.Join(s.importsDir(), name)
-	tmp := dst + ".part"
-	f, err := os.Create(tmp)
-	if err != nil {
-		fail(w, http.StatusInternalServerError, errorCode(err), err)
-		return
-	}
-	_, err = io.Copy(f, r.Body)
-	f.Close()
-	if err == nil {
-		err = os.Rename(tmp, dst)
-	}
-	if err != nil {
-		os.Remove(tmp)
-		fail(w, http.StatusInternalServerError, errorCode(err), err)
-		return
-	}
-	writeJSON(w, map[string]any{"ok": true, "path": dst})
-}
-
-func (s *Server) handleForgetImports(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		Path string `json:"path"`
-	}
-	if err := decode(r, &req); err != nil {
-		fail(w, http.StatusBadRequest, "failed", err)
-		return
-	}
-	if !samePath(filepath.Dir(req.Path), s.importsDir()) {
-		fail(w, http.StatusBadRequest, "failed", nil)
-		return
-	}
-	os.RemoveAll(req.Path)
-	writeJSON(w, map[string]any{"ok": true})
 }
 
 func (s *Server) handleCover(w http.ResponseWriter, r *http.Request) {
@@ -964,4 +1089,14 @@ func (s *Server) handleCover(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Cache-Control", "max-age=3600")
 	http.ServeFile(w, r, p)
+}
+
+// sources are the downloads that are open during an installation, by path.
+type sources map[string]archive.Source
+
+func (o sources) close() {
+	for p, src := range o {
+		src.Close()
+		delete(o, p)
+	}
 }

@@ -3,6 +3,7 @@ package archive
 import (
 	"archive/zip"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -15,324 +16,237 @@ import (
 
 // ---------- zip, jar, mrpack ----------
 
-type zipSource struct {
-	path string
-	kind string
-	rc   *zip.ReadCloser
-}
-
-func openZip(p, kind string) (Source, error) {
+// openZip opens a zip. atStart is false if something else comes before the
+// first entry.
+func openZip(p, kind string, atStart bool) (Source, error) {
+	// Mod.zip is the last part if Mod.z01 lies next to it.
+	if _, err := os.Stat(strings.TrimSuffix(p, filepath.Ext(p)) + ".z01"); err == nil {
+		return nil, ErrMultiPart
+	}
 	rc, err := zip.OpenReader(p)
 	if err != nil {
+		if !atStart && errors.Is(err, zip.ErrFormat) {
+			return nil, ErrWrongType
+		}
 		return nil, err
 	}
-	return &zipSource{path: p, kind: kind, rc: rc}, nil
-}
-
-func (z *zipSource) Path() string { return z.path }
-func (z *zipSource) Kind() string { return z.kind }
-func (z *zipSource) Close() error { return z.rc.Close() }
-
-func (z *zipSource) files() ([]*zip.File, []string, error) {
-	var files []*zip.File
-	var names []string
-	for _, f := range z.rc.File {
-		name, ok := CleanName(f.Name)
-		if !ok {
-			return nil, nil, ErrUnsafe
+	if !atStart && len(rc.File) > 0 {
+		// Without its other parts, the last part of a split zip still has
+		// the list of all files, but not the files.
+		if _, err := rc.File[0].DataOffset(); err != nil {
+			rc.Close()
+			return nil, ErrMultiPart
 		}
-		if name == "" || Ignored(name) || f.Mode()&fs.ModeSymlink != 0 {
+	}
+	rc.RegisterDecompressor(deflate64, newInflate64)
+	z := &packed{path: p, kind: kind, closer: rc.Close}
+	z.openAt = func(i int) (io.ReadCloser, error) { return rc.File[i].Open() }
+	list := make([]member, len(rc.File))
+	for i, f := range rc.File {
+		dir := f.FileInfo().IsDir() || strings.HasSuffix(f.Name, "\\")
+		list[i] = member{name: zipName(f), size: int64(f.UncompressedSize64), dir: dir, mode: f.Mode(), data: i}
+	}
+	z.setMembers(list)
+	for i, m := range z.members {
+		if z.err != nil || m.dir || m.name == "" {
 			continue
 		}
-		files = append(files, f)
-		names = append(names, name)
-	}
-	return files, names, nil
-}
-
-func (z *zipSource) Entries() ([]Entry, error) {
-	files, names, err := z.files()
-	if err != nil {
-		return nil, err
-	}
-	out := make([]Entry, 0, len(files))
-	for i, f := range files {
-		out = append(out, Entry{Name: names[i], Size: int64(f.UncompressedSize64), Dir: f.FileInfo().IsDir()})
-	}
-	return addImplicitDirs(out), nil
-}
-
-func (z *zipSource) ReadFiles(want []string, maxSize int64) (map[string][]byte, error) {
-	files, names, err := z.files()
-	if err != nil {
-		return nil, err
-	}
-	w := wanted(want)
-	out := map[string][]byte{}
-	for i, f := range files {
-		if !w[names[i]] || f.FileInfo().IsDir() || int64(f.UncompressedSize64) > maxSize {
-			continue
-		}
-		if f.Flags&0x1 != 0 {
-			return nil, ErrEncrypted
-		}
-		r, err := f.Open()
-		if err != nil {
-			return nil, err
-		}
-		b, err := io.ReadAll(io.LimitReader(r, maxSize+1))
-		r.Close()
-		if err != nil {
-			return nil, err
-		}
-		out[names[i]] = b
-	}
-	return out, nil
-}
-
-func (z *zipSource) Extract(prefix, dst string) error {
-	files, names, err := z.files()
-	if err != nil {
-		return err
-	}
-	for i, f := range files {
-		rel, ok := relUnder(names[i], prefix)
-		if !ok {
-			continue
-		}
-		if f.FileInfo().IsDir() {
-			if err := makeDir(dst, rel); err != nil {
-				return err
-			}
-			continue
-		}
-		if f.Flags&0x1 != 0 {
-			return ErrEncrypted
-		}
-		r, err := f.Open()
-		if err != nil {
-			return err
-		}
-		err = writeFile(dst, rel, f.Mode(), r)
-		r.Close()
-		if err != nil {
-			return err
+		switch f := rc.File[i]; {
+		case f.Flags&0x1 != 0:
+			z.err = ErrEncrypted
+		case f.Method != zip.Store && f.Method != zip.Deflate && f.Method != deflate64:
+			z.err = fmt.Errorf("%w: zip method %d", ErrMethod, f.Method)
 		}
 	}
-	return nil
+	return z, nil
 }
 
 // ---------- 7z ----------
 
-type sevenSource struct {
-	path string
-	rc   *sevenzip.ReadCloser
+func init() {
+	// The library asks for a password in no other way than failing on the
+	// garbage it gets without one, or not even that. Encrypted data is
+	// refused where it would be decrypted.
+	sevenzip.RegisterDecompressor([]byte{0x06, 0xf1, 0x07, 0x01},
+		func([]byte, uint64, []io.ReadCloser) (io.ReadCloser, error) { return nil, ErrEncrypted })
 }
 
-func open7z(p string) (Source, error) {
-	rc, err := sevenzip.OpenReader(p)
-	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "password") {
-			return nil, ErrEncrypted
-		}
-		return nil, err
-	}
-	return &sevenSource{path: p, rc: rc}, nil
-}
-
-func (s *sevenSource) Path() string { return s.path }
-func (s *sevenSource) Kind() string { return "7z" }
-func (s *sevenSource) Close() error { return s.rc.Close() }
-
-func (s *sevenSource) files() ([]*sevenzip.File, []string, error) {
-	var files []*sevenzip.File
-	var names []string
-	for _, f := range s.rc.File {
-		name, ok := CleanName(f.Name)
-		if !ok {
-			return nil, nil, ErrUnsafe
-		}
-		if name == "" || Ignored(name) || f.Mode()&fs.ModeSymlink != 0 {
-			continue
-		}
-		files = append(files, f)
-		names = append(names, name)
-	}
-	return files, names, nil
-}
-
-func (s *sevenSource) Entries() ([]Entry, error) {
-	files, names, err := s.files()
+func open7z(p string) (_ Source, err error) {
+	split := strings.EqualFold(filepath.Ext(p), ".001")
+	r, size, closer, err := openParts(p, split)
 	if err != nil {
 		return nil, err
 	}
-	out := make([]Entry, 0, len(files))
-	for i, f := range files {
-		out = append(out, Entry{Name: names[i], Size: int64(f.UncompressedSize), Dir: f.FileInfo().IsDir()})
+	done := false
+	defer func() {
+		if !done { // also after a crash of the library
+			closer()
+		}
+	}()
+	if err := check7z(r, size); err != nil {
+		if split && !errors.Is(err, ErrEncrypted) {
+			return nil, fmt.Errorf("%w: %v", ErrMultiPart, err)
+		}
+		return nil, err
 	}
-	return addImplicitDirs(out), nil
-}
-
-func (s *sevenSource) ReadFiles(want []string, maxSize int64) (map[string][]byte, error) {
-	files, names, err := s.files()
+	zr, err := sevenzip.NewReader(r, size)
 	if err != nil {
 		return nil, err
 	}
-	w := wanted(want)
-	out := map[string][]byte{}
-	for i, f := range files {
-		if !w[names[i]] || f.FileInfo().IsDir() || int64(f.UncompressedSize) > maxSize {
-			continue
-		}
-		r, err := f.Open()
-		if err != nil {
-			return nil, wrap7zErr(err)
-		}
-		b, err := io.ReadAll(io.LimitReader(r, maxSize+1))
-		r.Close()
-		if err != nil {
-			return nil, wrap7zErr(err)
-		}
-		out[names[i]] = b
+	z := &packed{path: p, kind: "7z", closer: closer}
+	z.openAt = func(i int) (io.ReadCloser, error) { return zr.File[i].Open() }
+	list := make([]member, len(zr.File))
+	for i, f := range zr.File {
+		list[i] = member{name: f.Name, size: int64(f.UncompressedSize), dir: f.FileInfo().IsDir(),
+			mode: f.Mode(), crc: f.CRC32, data: i}
 	}
-	return out, nil
+	z.setMembers(list)
+	if z.err == nil {
+		z.err = try7z(zr)
+	}
+	done = true
+	return z, nil
 }
 
-func (s *sevenSource) Extract(prefix, dst string) error {
-	files, names, err := s.files()
-	if err != nil {
-		return err
-	}
-	for i, f := range files {
-		rel, ok := relUnder(names[i], prefix)
-		if !ok {
+// try7z opens the first file of the first few streams, without unpacking
+// it. The list of files does not tell if they need a password or an
+// unknown method, and the user should learn that before installing.
+func try7z(zr *sevenzip.Reader) (err error) {
+	defer tidy(&err)
+	last, tried := -1, 0
+	for _, f := range zr.File {
+		if f.UncompressedSize == 0 || f.Stream == last {
 			continue
 		}
-		if f.FileInfo().IsDir() {
-			if err := makeDir(dst, rel); err != nil {
-				return err
-			}
-			continue
-		}
-		r, err := f.Open()
+		rc, err := f.Open()
 		if err != nil {
-			return wrap7zErr(err)
+			return err
 		}
-		err = writeFile(dst, rel, f.Mode(), r)
-		r.Close()
-		if err != nil {
-			return wrap7zErr(err)
+		rc.Close()
+		last = f.Stream
+		if tried++; tried == 16 {
+			break
 		}
 	}
 	return nil
 }
 
-func wrap7zErr(err error) error {
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "password") {
-		return ErrEncrypted
-	}
-	return err
-}
-
 // ---------- rar ----------
 
-// rarSource reads rar archives sequentially, because solid archives do not
-// allow random access.
-type rarSource struct {
-	path string
-}
-
-func openRar(p string) (Source, error) {
-	rc, err := rardecode.OpenReader(p)
-	if err != nil {
-		return nil, wrapRarErr(err)
+func openRar(p string, st fs.FileInfo, head []byte) (_ Source, err error) {
+	// The volume flags of the old format, which the library does not tell:
+	// 1 = part of a split archive, 0x100 = its first part.
+	flags := 0
+	if len(head) >= 12 && head[6] == 0 {
+		flags = int(head[10]) | int(head[11])<<8
 	}
-	rc.Close()
-	return &rarSource{path: p}, nil
-}
-
-func (r *rarSource) Path() string { return r.path }
-func (r *rarSource) Kind() string { return "rar" }
-func (r *rarSource) Close() error { return nil }
-
-// walk calls fn for every safe entry. fn may read from rd.
-func (r *rarSource) walk(fn func(name string, h *rardecode.FileHeader, rd io.Reader) error) error {
-	rc, err := rardecode.OpenReader(r.path)
-	if err != nil {
-		return wrapRarErr(err)
-	}
-	defer rc.Close()
-	for {
-		h, err := rc.Next()
-		if errors.Is(err, io.EOF) {
-			return nil
-		}
-		if err != nil {
-			return wrapRarErr(err)
-		}
-		if h.Encrypted || h.HeaderEncrypted {
-			return ErrEncrypted
-		}
-		name, ok := CleanName(h.Name)
-		if !ok {
-			return ErrUnsafe
-		}
-		if name == "" || Ignored(name) || h.Mode()&fs.ModeSymlink != 0 {
-			continue
-		}
-		if err := fn(name, h, rc); err != nil {
-			return err
+	follows := false
+	if m := partName.FindStringSubmatch(filepath.Base(p)); m != nil && m[1] != "1" {
+		follows = true
+		if flags&0x101 == 1 {
+			return nil, ErrMultiPart
 		}
 	}
-}
-
-func (r *rarSource) Entries() ([]Entry, error) {
-	var out []Entry
-	err := r.walk(func(name string, h *rardecode.FileHeader, _ io.Reader) error {
-		out = append(out, Entry{Name: name, Size: h.UnPackedSize, Dir: h.IsDir})
-		return nil
-	})
-	if err != nil {
+	// List reads only the headers, also in solid archives.
+	files, err := rardecode.List(p)
+	switch {
+	case err == nil:
+	case errors.Is(err, fs.ErrNotExist), errors.Is(err, rardecode.ErrBadVolumeNumber),
+		follows && errors.Is(err, rardecode.ErrInvalidFileBlock):
+		return nil, fmt.Errorf("%w: %v", ErrMultiPart, err)
+	default:
 		return nil, err
 	}
-	return addImplicitDirs(out), nil
-}
 
-func (r *rarSource) ReadFiles(want []string, maxSize int64) (map[string][]byte, error) {
-	w := wanted(want)
-	out := map[string][]byte{}
-	err := r.walk(func(name string, h *rardecode.FileHeader, rd io.Reader) error {
-		if !w[name] || h.IsDir || h.UnPackedSize > maxSize {
-			return nil
+	z := &packed{path: p, kind: "rar", closer: func() error { return nil }}
+	z.openAt = func(i int) (io.ReadCloser, error) { return files[i].Open() }
+	list := make([]member, len(files))
+	index := map[string]int{}
+	packedSize, solid := int64(0), false
+	for i, f := range files {
+		packedSize += f.PackedSize
+		solid = solid || f.Solid
+		if f.Encrypted || f.HeaderEncrypted {
+			z.err = ErrEncrypted
 		}
-		b, err := io.ReadAll(io.LimitReader(rd, maxSize+1))
-		if err != nil {
-			return err
+		m := member{name: decodeName(f.Name), size: f.UnPackedSize, dir: f.IsDir, mode: f.Mode(), data: i}
+		if f.UnKnownSize {
+			m.size = -1
 		}
-		out[name] = b
-		return nil
-	})
-	return out, err
-}
-
-func (r *rarSource) Extract(prefix, dst string) error {
-	return r.walk(func(name string, h *rardecode.FileHeader, rd io.Reader) error {
-		rel, ok := relUnder(name, prefix)
-		if !ok {
-			return nil
+		switch f.LinkType {
+		case rardecode.LinkTypeNone:
+		case rardecode.LinkTypeHardLink, rardecode.LinkTypeFileCopy:
+			// The same content as an earlier file, stored only there.
+			t, ok := index[f.LinkTarget]
+			if !ok && z.err == nil {
+				z.err = fmt.Errorf("%w: %s stands for a missing file", ErrDamaged, m.name)
+			}
+			m.data = list[t].data
+		default:
+			m.mode |= fs.ModeSymlink
 		}
-		if h.IsDir {
-			return makeDir(dst, rel)
+		if f.Version > 0 {
+			m.name = "" // an old version of a file that is stored again
+		} else {
+			index[f.Name] = i
 		}
-		return writeFile(dst, rel, h.Mode(), rd)
-	})
-}
-
-func wrapRarErr(err error) error {
-	if err != nil && strings.Contains(strings.ToLower(err.Error()), "password") {
-		return ErrEncrypted
+		list[i] = m
 	}
-	return err
+	// The old format has no mark at its end, so the list of an incomplete
+	// download looks fine.
+	if z.err == nil && flags&1 == 0 && packedSize > st.Size() && head[6] == 0 {
+		z.err = fmt.Errorf("%w: the file is too short", ErrDamaged)
+	}
+	if solid {
+		s := &solidRar{path: p, files: files}
+		z.openAt, z.closer = s.open, s.close
+	}
+	if z.err == nil {
+		z.setMembers(list)
+	}
+	return z, nil
+}
+
+// solidRar reads the files of a solid archive, where each file needs the
+// ones before it. It goes on behind the file read last as long as it can,
+// instead of starting again at the front.
+type solidRar struct {
+	path  string
+	files []*rardecode.File
+	rc    *rardecode.ReadCloser
+	next  int // index of the file that comes next in rc
+}
+
+func (s *solidRar) open(i int) (io.ReadCloser, error) {
+	if s.rc == nil || i < s.next {
+		s.close()
+		rc, err := rardecode.OpenReader(s.path)
+		if err != nil {
+			return nil, err
+		}
+		s.rc, s.next = rc, 0
+	}
+	for s.next <= i {
+		h, err := s.rc.Next()
+		if errors.Is(err, io.EOF) || err == nil && h.Name != s.files[s.next].Name {
+			err = io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			s.close()
+			return nil, err
+		}
+		s.next++
+	}
+	return io.NopCloser(s.rc), nil
+}
+
+func (s *solidRar) close() error {
+	if s.rc == nil {
+		return nil
+	}
+	rc := s.rc
+	s.rc = nil
+	return rc.Close()
 }
 
 // ---------- plain folders ----------
@@ -356,6 +270,19 @@ func (d *dirSource) Close() error { return nil }
 
 func (d *dirSource) base() string { return filepath.Base(d.root) }
 
+// linkOrDevice reports whether the entry p of a folder is something else
+// than a normal file or folder. Links are never followed, because they may
+// lead out of the folder.
+func linkOrDevice(p string, t fs.FileMode) bool {
+	if t&fs.ModeIrregular != 0 && t&fs.ModeDir == 0 {
+		// On Windows this is a junction, which is a link to a folder, or
+		// a file of a cloud drive, which can be read like any other.
+		st, err := os.Stat(p)
+		return err != nil || st.IsDir()
+	}
+	return t&^(fs.ModeDir|fs.ModeIrregular) != 0
+}
+
 func (d *dirSource) Entries() ([]Entry, error) {
 	base := d.base()
 	out := []Entry{{Name: base, Dir: true}}
@@ -366,7 +293,7 @@ func (d *dirSource) Entries() ([]Entry, error) {
 		if p == d.root {
 			return nil
 		}
-		if de.Type()&fs.ModeSymlink != 0 {
+		if linkOrDevice(p, de.Type()) {
 			return nil
 		}
 		rel, _ := filepath.Rel(d.root, p)
@@ -403,9 +330,15 @@ func (d *dirSource) local(name string) (string, bool) {
 	if rel == "" {
 		return d.root, true
 	}
-	p, err := SafeJoin(d.root, rel)
-	if err != nil {
+	if _, err := SafeJoin(d.root, rel); err != nil {
 		return "", false
+	}
+	p := d.root
+	for _, part := range strings.Split(rel, "/") {
+		p = filepath.Join(p, part)
+		if st, err := os.Lstat(p); err != nil || linkOrDevice(p, st.Mode().Type()) {
+			return "", false
+		}
 	}
 	return p, true
 }
@@ -417,8 +350,8 @@ func (d *dirSource) ReadFiles(want []string, maxSize int64) (map[string][]byte, 
 		if !ok {
 			continue
 		}
-		st, err := os.Lstat(p)
-		if err != nil || !st.Mode().IsRegular() || st.Size() > maxSize {
+		st, err := os.Stat(p)
+		if err != nil || st.IsDir() || st.Size() > maxSize {
 			continue
 		}
 		b, err := os.ReadFile(p)
@@ -455,13 +388,13 @@ func (d *dirSource) Extract(prefix, dst string) error {
 	return copyTree(src, dst)
 }
 
-// copyTree copies a folder recursively, skipping symlinks and OS junk.
+// copyTree copies a folder recursively, without links and OS junk.
 func copyTree(src, dst string) error {
 	return filepath.WalkDir(src, func(p string, de fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if de.Type()&fs.ModeSymlink != 0 {
+		if linkOrDevice(p, de.Type()) {
 			return nil
 		}
 		rel, _ := filepath.Rel(src, p)
@@ -471,11 +404,9 @@ func copyTree(src, dst string) error {
 			}
 			return nil
 		}
-		if rel == "." {
-			return os.MkdirAll(dst, 0o755)
-		}
+		to := filepath.Join(dst, rel)
 		if de.IsDir() {
-			return makeDir(dst, filepath.ToSlash(rel))
+			return os.MkdirAll(to, 0o755)
 		}
 		info, err := de.Info()
 		if err != nil {
@@ -486,7 +417,7 @@ func copyTree(src, dst string) error {
 			return err
 		}
 		defer f.Close()
-		return writeFile(dst, filepath.ToSlash(rel), info.Mode(), f)
+		return writeFile(to, "", info.Mode(), f)
 	})
 }
 
@@ -511,9 +442,6 @@ func CopyFile(src, dst string) error {
 	}
 	return out.Close()
 }
-
-// CopyTree is exported for the installer's cross-drive fallback.
-func CopyTree(src, dst string) error { return copyTree(src, dst) }
 
 // ---------- single mod files ----------
 

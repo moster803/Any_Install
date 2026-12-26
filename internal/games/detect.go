@@ -28,7 +28,99 @@ type layout struct {
 	windows   bool   // the Windows version is installed (Proton on Linux)
 	antiCheat bool
 	signed    bool     // Unreal: the game's paks are signed, so mods are ignored
+	native    bool     // a program for Linux was found
 	exes      []string // program names, to see whether the game runs
+	launchers []string // used as exes only if there is nothing else
+}
+
+// notTheGame are parts of the names of programs in a game folder that do
+// not run while playing, or that say nothing about the game.
+var notTheGame = []string{"unins", "crash", "setup", "install", "redist", "prereq", "report", "touchup", "cleanup", "subprocess", "helper"}
+
+// commonTools come with many games, but may just as well run for another
+// program (Minecraft is "javaw.exe").
+var commonTools = map[string]bool{
+	"java": true, "javaw": true, "python": true, "python3": true, "pythonw": true, "node": true, "dotnet": true,
+	"createdump": true, "ffmpeg": true, "ffprobe": true, "7z": true, "7za": true, "curl": true, "wget": true,
+	"bash": true, "sh": true, "cmd": true, "steam": true,
+}
+
+// addProgram remembers a program of the game. It returns false for one
+// that is only a tool.
+func (l *layout) addProgram(name string) bool {
+	lower := strings.ToLower(name)
+	if commonTools[strings.TrimSuffix(lower, ".exe")] {
+		return false
+	}
+	for _, p := range notTheGame {
+		if strings.Contains(lower, p) {
+			return false
+		}
+	}
+	list := &l.exes
+	if strings.Contains(lower, "launcher") {
+		// The launcher says little about the game itself, which is another
+		// program (REDprelauncher.exe, Cyberpunk2077.exe).
+		list = &l.launchers
+	}
+	if !containsFold(*list, name) {
+		*list = append(*list, name)
+	}
+	return true
+}
+
+// programDir reports whether games keep their program in folders with this
+// name ("bin/x64", "Binaries/Win64", "Game/Bin").
+func programDir(lower string) bool {
+	for _, p := range []string{"bin", "win", "linux", "x64", "x86"} {
+		if strings.HasPrefix(lower, p) {
+			return true
+		}
+	}
+	switch lower {
+	case "game", "system", "client", "retail", "release":
+		return true
+	}
+	return false
+}
+
+// addPrograms looks for programs in a folder and, as long as they are
+// named like program folders, in its sub-folders.
+func (l *layout) addPrograms(dir string, depth int) {
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range ents {
+		lower := strings.ToLower(e.Name())
+		switch {
+		case e.IsDir():
+			if depth > 1 && programDir(lower) {
+				l.addPrograms(filepath.Join(dir, e.Name()), depth-1)
+			}
+		case strings.HasSuffix(lower, ".exe"):
+			if l.addProgram(e.Name()) {
+				l.windows = true
+			}
+		case linuxProgram(e):
+			if strings.HasPrefix(strings.ToLower(filepath.Base(dir)), "linux") {
+				l.native = true
+			}
+			l.addProgram(e.Name())
+		}
+	}
+}
+
+// linuxProgram reports whether a file may be a program without ending, as
+// native Linux games have them ("eurotrucks2", "StardewValley"). On drives
+// shared with Windows that is every file without ending, so this alone
+// does not tell that the game is the Linux version.
+func linuxProgram(e os.DirEntry) bool {
+	if runtime.GOOS == "windows" || filepath.Ext(e.Name()) != "" {
+		return false
+	}
+	st, err := e.Info()
+	return err == nil && st.Mode().IsRegular() && st.Mode()&0o111 != 0
 }
 
 // antiCheatDirs and antiCheatFile recognise anti-cheat systems by their
@@ -56,11 +148,16 @@ func inspect(dir string) layout {
 		return l
 	}
 	var mods string
+	var unity, bins []string // names before "_Data"; folders with programs
+	files := map[string]bool{}
 	for _, e := range ents {
 		name := e.Name()
 		lower := strings.ToLower(name)
 		full := filepath.Join(dir, name)
 		if e.IsDir() {
+			if programDir(lower) {
+				bins = append(bins, full)
+			}
 			switch {
 			case lower == "bepinex":
 				if hasAny(filepath.Join(full, "core"), "BepInEx.dll", "BepInEx.Preloader.dll", "BepInEx.Core.dll", "BepInEx.Unity.Mono.dll", "BepInEx.Unity.IL2CPP.dll") {
@@ -75,6 +172,7 @@ func inspect(dir string) layout {
 			case antiCheatDirs[lower]:
 				l.antiCheat = true
 			case strings.HasSuffix(lower, "_data"):
+				unity = append(unity, name[:len(name)-len("_data")])
 				if exists(filepath.Join(full, "Managed", "Assembly-CSharp.dll")) {
 					l.unity = "mono"
 				}
@@ -83,6 +181,7 @@ func inspect(dir string) layout {
 			}
 			continue
 		}
+		files[name] = true
 		switch {
 		case lower == "gameassembly.dll" || lower == "gameassembly.so":
 			l.unity = "il2cpp"
@@ -90,11 +189,18 @@ func inspect(dir string) layout {
 			l.antiCheat = true
 		case strings.HasSuffix(lower, ".exe"):
 			l.windows = true
-			if !strings.Contains(lower, "unins") && !strings.Contains(lower, "crash") && !strings.Contains(lower, "setup") {
-				l.exes = append(l.exes, name)
-			}
+			l.addProgram(name)
 		case strings.HasSuffix(lower, ".x86_64") || strings.HasSuffix(lower, ".x86"):
-			l.exes = append(l.exes, name)
+			l.native = true
+			l.addProgram(name)
+		case linuxProgram(e):
+			l.addProgram(name)
+		}
+	}
+	for _, name := range unity {
+		if files[name] { // "RimWorldLinux" next to "RimWorldLinux_Data"
+			l.native = true
+			l.addProgram(name)
 		}
 	}
 	if l.project == "" && hasPak(filepath.Join(dir, "Content", "Paks")) {
@@ -102,13 +208,10 @@ func inspect(dir string) layout {
 	}
 	if l.project != "" {
 		// Unreal games start <Project>/Binaries/Win64/<Project>-Win64-Shipping.exe.
-		if bins, err := os.ReadDir(filepath.Join(l.project, "Binaries", "Win64")); err == nil {
-			for _, b := range bins {
+		bins = append(bins, filepath.Join(l.project, "Binaries"))
+		if win64, err := os.ReadDir(filepath.Join(l.project, "Binaries", "Win64")); err == nil {
+			for _, b := range win64 {
 				lower := strings.ToLower(b.Name())
-				if strings.HasSuffix(lower, ".exe") {
-					l.windows = true
-					l.exes = append(l.exes, b.Name())
-				}
 				if antiCheatDirs[lower] || antiCheatFile(lower) {
 					l.antiCheat = true
 				}
@@ -116,12 +219,20 @@ func inspect(dir string) layout {
 		}
 		l.signed = hasSigned(filepath.Join(l.project, "Content", "Paks"))
 	}
-	if !l.windows {
-		// Many games keep their program in a sub-folder
-		// (bin/win_x64/eurotrucks2.exe, Game/Bin/TS4_x64.exe).
-		nested := nestedExes(dir)
-		l.exes = append(l.exes, nested...)
-		l.windows = len(nested) > 0
+	// Many games keep their program in a sub-folder, with or without a
+	// launcher at the top (bin/x64/Cyberpunk2077.exe, Game/Bin/TS4_x64.exe).
+	for _, d := range bins {
+		l.addPrograms(d, 3)
+	}
+	if !l.windows && !l.native {
+		for _, name := range nestedExes(dir) {
+			if l.addProgram(name) {
+				l.windows = true
+			}
+		}
+	}
+	if len(l.exes) == 0 {
+		l.exes = l.launchers
 	}
 	switch {
 	case l.system == SysBepInEx:
@@ -156,8 +267,8 @@ func hasAny(dir string, names ...string) bool {
 	return false
 }
 
-// nestedExes finds Windows programs up to three folders deep. The search
-// is bounded, as game folders can be huge.
+// nestedExes finds Windows programs up to three folders deep, whatever the
+// folders are called. The search is bounded, as game folders can be huge.
 func nestedExes(dir string) []string {
 	var out []string
 	seen := 0
@@ -176,7 +287,7 @@ func nestedExes(dir string) []string {
 			}
 			return nil
 		}
-		if strings.HasSuffix(lower, ".exe") && !strings.Contains(lower, "unins") && !strings.Contains(lower, "crash") && !strings.Contains(lower, "setup") {
+		if strings.HasSuffix(lower, ".exe") {
 			out = append(out, d.Name())
 		}
 		return nil

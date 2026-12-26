@@ -1,8 +1,13 @@
 package sys
 
 import (
+	"encoding/base64"
+	"errors"
+	"io/fs"
+	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"unsafe"
@@ -10,71 +15,193 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-const createNoWindow = 0x08000000
-
-func hidden(cmd *exec.Cmd) *exec.Cmd {
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
-	return cmd
+// openLink does not start rundll32 hidden: it may hand that on, and then
+// the browser or Steam has no window. There is no console to hide anyway.
+func openLink(target string) error {
+	return exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", target).Start()
 }
 
-// Open opens a folder in Explorer or a link (also steam://) with its
-// registered program.
-func Open(target string) error {
-	if !strings.Contains(target, "://") {
-		return exec.Command("explorer.exe", target).Start()
+// openFolder shows a folder in Explorer. Explorer has its own rules for
+// its command line: without quotes, a comma ends the path.
+func openFolder(p string) error {
+	if !strings.HasSuffix(p, `\`) { // a whole drive like D:\ stays as it is
+		p = `"` + p + `"`
 	}
-	return hidden(exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", target)).Start()
+	cmd := exec.Command("explorer.exe")
+	cmd.SysProcAttr = &syscall.SysProcAttr{CmdLine: "explorer.exe " + p}
+	return cmd.Start()
 }
 
-// Start runs a program in its own folder.
-func Start(exe string) error {
+func start(exe string) error {
 	cmd := exec.Command(exe)
 	cmd.Dir = filepath.Dir(exe)
 	return cmd.Start()
 }
 
-// Running reports whether a process with one of the given names (for
-// example "eldenring.exe") is running.
-func Running(names []string) bool {
-	if len(names) == 0 {
-		return false
-	}
-	want := map[string]bool{}
-	for _, n := range names {
-		want[strings.ToLower(n)] = true
-	}
+// GameRunning reports whether a process matches the query. A process that
+// Windows does not let us look into only counts by its name.
+func GameRunning(q Query) bool {
+	m := newMatcher(q)
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return false
 	}
 	defer windows.CloseHandle(snap)
+	self := uint32(os.Getpid())
 	var pe windows.ProcessEntry32
 	pe.Size = uint32(unsafe.Sizeof(pe))
 	for err = windows.Process32First(snap, &pe); err == nil; err = windows.Process32Next(snap, &pe) {
-		if want[strings.ToLower(windows.UTF16ToString(pe.ExeFile[:]))] {
+		if pe.ProcessID == self {
+			continue
+		}
+		name := windows.UTF16ToString(pe.ExeFile[:])
+		if m.names[strings.ToLower(name)] {
+			return true
+		}
+		java := len(m.args) > 0 && isJava(name)
+		if len(m.dirs) == 0 && !java {
+			continue
+		}
+		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pe.ProcessID)
+		if err != nil {
+			continue
+		}
+		hit := m.inDirs(programPath(h)) || java && m.inArgs(commandLine(h))
+		windows.CloseHandle(h)
+		if hit {
 			return true
 		}
 	}
 	return false
 }
 
-// PickFolder shows the Windows folder picker.
+// programPath returns the full path of a process's program, or "".
+func programPath(h windows.Handle) string {
+	for n := uint32(windows.MAX_PATH); n <= 1<<15; n *= 8 {
+		buf := make([]uint16, n)
+		size := n
+		if windows.QueryFullProcessImageName(h, 0, &buf[0], &size) == nil {
+			return windows.UTF16ToString(buf[:size])
+		}
+	}
+	return ""
+}
+
+// commandLine returns the command line of a process, or "".
+func commandLine(h windows.Handle) string {
+	size := uint32(8 << 10)
+	for range 2 {
+		// Windows writes a UNICODE_STRING followed by its text. The buffer
+		// holds numbers and not pointers, so the garbage collector does not
+		// look at it, and it is pinned because the string points into it.
+		buf := make([]uint64, (size+7)/8)
+		size = uint32(len(buf) * 8)
+		start := unsafe.Pointer(&buf[0])
+		var pin runtime.Pinner
+		pin.Pin(&buf[0])
+		var need uint32
+		err := windows.NtQueryInformationProcess(h, windows.ProcessCommandLineInformation, start, size, &need)
+		text := ""
+		if err == nil {
+			length := uintptr(*(*uint16)(start)) // in bytes
+			at := *(*uintptr)(unsafe.Add(start, unsafe.Offsetof(windows.NTUnicodeString{}.Buffer)))
+			if off := at - uintptr(start); at >= uintptr(start) && off <= uintptr(size) && length <= uintptr(size)-off {
+				text = windows.UTF16ToString(unsafe.Slice((*uint16)(unsafe.Add(start, off)), length/2))
+			}
+		}
+		pin.Unpin()
+		if err == nil || need <= size {
+			return text
+		}
+		size = need
+	}
+	return ""
+}
+
+// ErrorKind tells what went wrong with a file, independent of the system's
+// language: "in_use", "disk_full", "permission", "read_only",
+// "path_too_long", or "" if it is something else.
+func ErrorKind(err error) string {
+	is := func(numbers ...error) bool {
+		for _, n := range numbers {
+			if errors.Is(err, n) {
+				return true
+			}
+		}
+		return false
+	}
+	switch {
+	case is(windows.ERROR_SHARING_VIOLATION, windows.ERROR_LOCK_VIOLATION, windows.ERROR_USER_MAPPED_FILE,
+		windows.ERROR_DELETE_PENDING, windows.ERROR_BUSY):
+		return "in_use"
+	case is(windows.ERROR_DISK_FULL, windows.ERROR_HANDLE_DISK_FULL, windows.ERROR_DISK_QUOTA_EXCEEDED):
+		return "disk_full"
+	case is(windows.ERROR_WRITE_PROTECT):
+		return "read_only"
+	case is(windows.ERROR_FILENAME_EXCED_RANGE, windows.ERROR_BUFFER_OVERFLOW):
+		return "path_too_long"
+	case is(fs.ErrPermission):
+		// "Access denied" is also what Windows says when a folder with an
+		// open file is renamed or a running program is deleted. Whoever may
+		// not write to a folder at all already fails at creating files.
+		if moving(err) {
+			return "in_use"
+		}
+		return "permission"
+	}
+	return ""
+}
+
+// moving reports whether an error comes from renaming or deleting.
+func moving(err error) bool {
+	if le, ok := errors.AsType[*os.LinkError](err); ok {
+		return le.Op == "rename"
+	}
+	if pe, ok := errors.AsType[*fs.PathError](err); ok {
+		switch pe.Op {
+		case "remove", "unlinkat", "openfdat": // os.Remove and os.RemoveAll
+			return true
+		}
+	}
+	return false
+}
+
+// PickFolder shows the Windows folder picker. The title and the chosen
+// path travel in ways that no quote, umlaut or code page can break: as an
+// environment variable and as base64.
 func PickFolder(title string) (string, error) {
-	script := `Add-Type -AssemblyName System.Windows.Forms;` +
+	const script = `$ErrorActionPreference = 'Stop';` +
+		`Add-Type -AssemblyName System.Windows.Forms;` +
+		// The owner is never shown; it only puts the dialog in front of
+		// all other windows.
 		`$f = New-Object System.Windows.Forms.Form -Property @{TopMost=$true};` +
 		`$d = New-Object System.Windows.Forms.FolderBrowserDialog;` +
-		`$d.Description = '` + strings.ReplaceAll(title, "'", "''") + `';` +
-		`$d.UseDescriptionForTitle = $true;` +
-		`if ($d.ShowDialog($f) -eq 'OK') { [Console]::OutputEncoding = [Text.Encoding]::UTF8; $d.SelectedPath }`
-	out, err := hidden(exec.Command("powershell.exe", "-NoProfile", "-STA", "-Command", script)).Output()
+		`$d.Description = $env:ANYINSTALL_TITLE;` +
+		`if ($d.ShowDialog($f) -eq 'OK') { 'OK ' + [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes($d.SelectedPath)) } else { 'CANCEL' }`
+	cmd := exec.Command("powershell.exe", "-NoProfile", "-STA", "-Command", script)
+	// Only the console is hidden. HideWindow could also hide the dialog.
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_NO_WINDOW}
+	cmd.Env = append(os.Environ(), "ANYINSTALL_TITLE="+title)
+	out, err := cmd.Output()
 	if err != nil {
 		return "", ErrNoPicker
 	}
-	p := strings.TrimSpace(string(out))
-	if p == "" {
+	return pickedFolder(string(out))
+}
+
+// pickedFolder reads what the script above printed. Anything unexpected
+// means that PowerShell could not show the dialog.
+func pickedFolder(out string) (string, error) {
+	out = strings.TrimSpace(strings.TrimPrefix(out, "\ufeff"))
+	if out == "CANCEL" {
 		return "", ErrCancelled
 	}
-	return p, nil
+	code, ok := strings.CutPrefix(out, "OK ")
+	p, err := base64.StdEncoding.DecodeString(code)
+	if !ok || err != nil || len(p) == 0 {
+		return "", ErrNoPicker
+	}
+	return string(p), nil
 }
 
 // ScreenSize returns the size of the main screen in scaled pixels (the

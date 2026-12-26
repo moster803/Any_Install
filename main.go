@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/moster803/Any_Install/internal/demo"
@@ -68,7 +69,7 @@ func main() {
 	// Already running? Then just show the existing window again.
 	instFile := filepath.Join(dataDir, "instance.json")
 	if inst, ok := running(instFile); ok {
-		log.Printf("already running at %s", inst.URL)
+		log.Printf("already running, process %d", inst.PID)
 		if _, err := window.Open(inst.URL); err != nil {
 			sys.MessageBox("Any Install", "Any Install läuft bereits: "+inst.URL)
 		}
@@ -85,11 +86,11 @@ func main() {
 	}
 	b, _ := json.Marshal(instance{URL: url, Token: srv.Token, PID: os.Getpid()})
 	_ = os.WriteFile(instFile, b, 0o600)
+	_ = os.Chmod(instFile, 0o600) // a file left over from before keeps its rights
 	defer os.Remove(instFile)
 
 	fmt.Println("Any Install läuft / is running:", url)
-	log.Printf("listening on %s", url)
-	started := time.Now()
+	log.Printf("listening on %s", withoutToken(url)) // the log gets sent around
 	if _, err := window.Open(url); err != nil {
 		log.Printf("window: %v", err)
 		sys.MessageBox("Any Install", "Bitte öffne diese Adresse im Browser / Please open in your browser:\n"+url)
@@ -98,7 +99,7 @@ func main() {
 	if os.Getenv("ANYINSTALL_NO_BROWSER") != "" {
 		select {} // headless mode for tests: run until killed
 	}
-	for !srv.ShouldExit(started) {
+	for !srv.ShouldExit() {
 		time.Sleep(2 * time.Second)
 	}
 	log.Printf("window closed, exiting")
@@ -111,11 +112,11 @@ func running(instFile string) (instance, bool) {
 	if err != nil || json.Unmarshal(b, &inst) != nil || inst.URL == "" {
 		return inst, false
 	}
-	base := inst.URL
-	if i := len(base) - len("/?t="+inst.Token); i > 0 {
-		base = base[:i]
+	// The program that runs already has to wait for the new window.
+	req, err := http.NewRequest("GET", withoutToken(inst.URL)+"/api/ping?id="+server.PageOpening, nil)
+	if err != nil {
+		return inst, false
 	}
-	req, _ := http.NewRequest("GET", base+"/api/ping", nil)
 	req.Header.Set("X-Token", inst.Token)
 	client := &http.Client{Timeout: 2 * time.Second}
 	resp, err := client.Do(req)
@@ -126,6 +127,12 @@ func running(instFile string) (instance, bool) {
 	return inst, resp.StatusCode == http.StatusOK
 }
 
+// withoutToken cuts the access key off a start URL.
+func withoutToken(url string) string {
+	base, _, _ := strings.Cut(url, "/?t=")
+	return base
+}
+
 // setupLog writes a small log file that can be sent along with a problem
 // report.
 func setupLog(dataDir string) {
@@ -133,9 +140,10 @@ func setupLog(dataDir string) {
 	if st, err := os.Stat(p); err == nil && st.Size() > 1<<20 {
 		os.Rename(p, p+".old")
 	}
-	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
 	}
+	_ = os.Chmod(p, 0o600) // logs of older versions could be read by everyone
 	log.SetOutput(io.MultiWriter(f, os.Stderr))
 }

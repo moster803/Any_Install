@@ -4,6 +4,8 @@
 
   const $app = document.getElementById("app");
   const $overlay = document.getElementById("overlay");
+  const $toast = document.getElementById("toast");
+  const $file = document.getElementById("file-input");
 
   // The token from the start URL authorises our API calls. It is kept for
   // reloads and removed from the address bar.
@@ -15,25 +17,36 @@
   } catch (e) { /* storage blocked: keep the token in memory */ }
   if (query.get("t")) history.replaceState(null, "", location.pathname);
 
+  // Every open page has its own id, so the program knows when the last one
+  // is gone.
+  const PAGE = [...crypto.getRandomValues(new Uint8Array(8))].map((b) => b.toString(16).padStart(2, "0")).join("");
+
+  // Files the program can open, the same list as in internal/archive.
+  const ARCHIVES = ["zip", "7z", "rar", "jar", "mrpack"];
+  const FILE_TYPES = [...ARCHIVES, "pak", "utoc", "ucas", "dll", "scs", "package", "ts4script"];
+
   const S = {
     lang: "de",
     state: null,      // /api/state
     game: null,       // selected game id
-    view: "loading",  // loading | pick | main | done
+    view: "loading",  // loading | pick | main | done | stop
     tab: "new",       // new | mine
     scan: null,
     scanning: false,
-    sel: new Set(),
-    unchecked: new Set(),
+    sel: new Set(),       // what is ticked now
+    picked: new Set(),    // ticked by the user
+    unchecked: new Set(), // unticked by the user
     open: new Set(),   // packs whose single mods are shown
     busyHint: "",
     showOthers: false,
     installed: null,
     result: null,
+    running: false,   // an action waits for its answer, the page is locked
     busy: "",
     dialog: null,
-    toast: "",
+    stop: null,       // why the program cannot go on (view "stop")
     confirm: "",
+    typed: {},        // text in input fields that is not saved yet, by id
     pathInput: "",
     folderPanel: false,
     folderInput: false,
@@ -63,6 +76,7 @@
     let res;
     try { res = await fetch(path, opts); } catch (e) { throw { error: "offline_app", detail: String(e) }; }
     const data = await res.json().catch(() => ({}));
+    if (res.status === 403) throw { error: "no_key" }; // opened without the key from the start address
     if (!res.ok) throw (data && data.error) ? data : { error: "failed", detail: "HTTP " + res.status };
     return data;
   }
@@ -91,7 +105,13 @@
     if (d.getFullYear() !== today.getFullYear()) opts.year = "numeric";
     return d.toLocaleDateString(locale, opts);
   }
-  const loaderName = (l) => (l ? t("loader_" + l) : "");
+  // A mod can support several loaders ("fabric/neoforge").
+  const loaders = (l) => String(l || "").split(/[\/,]\s*/).filter(Boolean);
+  // A mod file can support several loaders, each with its own Minecraft
+  // versions. m.loader is the main one, m.also lists the others.
+  const modLoaders = (m) => [{ loader: m.loader, mcVersion: m.mcVersion }, ...(m.also || [])].filter((x) => x.loader);
+  const fabricReq = (m) => modLoaders(m).find((x) => loaders(x.loader).includes("fabric"))?.mcVersion || "";
+  const loaderName = (l) => loaders(l).map((x) => (I18N.de["loader_" + x] ? t("loader_" + x) : x)).join("/");
   // In demo mode the long temporary folder is shown as "Demo".
   const shownPath = (p) => {
     const root = S.state?.demo;
@@ -103,89 +123,158 @@
     if (p.loader) p.loader = loaderName(p.loader);
     let code = n.code;
     if (code === "mc_needs_loader") {
-      const raw = n.params?.loader;
-      if (raw === "forge" || raw === "neoforge") code = "mc_needs_loader_manual";
-      else if (!p.mc) code = "mc_needs_loader_any";
+      // Any Install can only set up Fabric.
+      code += loaders(n.params?.loader).includes("fabric") ? "" : "_manual";
+      if (!p.mc) code += "_any";
     }
     return t("note." + code, p);
   }
+  // The notes of a mod. A note keeps the Minecraft version its mod asks
+  // for, so that a button can set up Fabric for it.
+  const notesOf = (m) => (m.notes || []).map((n) => ({ ...n, req: fabricReq(m) }));
   function notesHTML(notes) {
     if (!notes || !notes.length) return "";
+    const more = (n) => n.code === "mc_wrong_version" && n.req && !otherLauncher() && loaders(n.params?.loader).includes("fabric")
+      ? ` ${esc(t("or"))} <button class="link" data-action="fabric-more" data-req="${esc(n.req)}" data-mc="${esc(n.params.need)}" data-have="${esc(n.params.have)}">${esc(t("fabric_setup_for", { mc: n.params.need }))}</button>` : "";
     return `<div class="notes">${notes.map((n) =>
-      `<div class="note ${esc(n.level)}">${icon(n.level === "info" ? "info" : "warn")}<span>${esc(noteText(n))}</span></div>`).join("")}</div>`;
+      `<div class="note ${esc(n.level)}">${icon(n.level === "info" ? "info" : "warn")}<span>${esc(noteText(n))}${more(n)}</span></div>`).join("")}</div>`;
   }
+  // The text of an error. When the program says which mod it is about, its
+  // name is always part of the text.
   function errorText(e) {
-    const p = { ...(e.params || {}) };
-    if (!p.mod) p.mod = "";
-    return t("err." + (e.error || "failed"), p);
+    const key = "err." + (I18N.de["err." + e.error] ? e.error : "failed");
+    const p = e.params || {};
+    if (!p.mod) return t(key, { ...p, mod: "\0" }).replace(/[„“]\0[“”]/g, t("the_file"));
+    const named = t(key, { mod: "\0" }).includes("\0");
+    return named ? t(key, p) : t("err_with_mod", { mod: p.mod, text: t(key, p) });
   }
 
   function showError(e, retry) {
     S.busy = "";
-    S.dialog = { text: errorText(e), detail: e.detail || "", retry };
+    if (e.error === "no_key") {
+      S.view = "stop";
+      S.stop = e;
+      S.dialog = null;
+      S.folderPanel = false;
+    } else S.dialog = { text: errorText(e), detail: e.detail || (e instanceof Error ? String(e) : ""), retry };
     render();
   }
   let toastTimer = 0;
   function toast(text) {
-    S.toast = text;
+    $toast.innerHTML = `<div class="toast">${icon("check")}<span>${esc(text)}</span></div>`;
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { S.toast = ""; renderOverlay(); }, 3500);
-    renderOverlay();
+    toastTimer = setTimeout(() => { $toast.innerHTML = ""; }, 3500);
   }
 
   // ---------- data ----------
 
   async function loadState() {
-    S.state = await api("GET", "/api/state");
+    const st = await api("GET", "/api/state");
+    S.state = { ...st, games: st.games || [], steam: st.steam || {} };
     if (!S.langChosen) S.lang = S.state.lang || ((navigator.language || "").toLowerCase().startsWith("de") ? "de" : "en");
     document.documentElement.lang = S.lang;
   }
 
+  // Only the newest answer for the game that is open counts: a slow search
+  // must not show up in the game the user has changed to in the meantime.
+  let scanNo = 0, installedNo = 0;
+
+  // Searches the downloads. Returns false if that failed or if the answer
+  // came too late.
   async function rescan(silent) {
-    if (!S.game) return;
+    if (!S.game) return false;
+    const id = S.game, no = ++scanNo;
     if (!silent) { S.scan = null; render(); }
     S.scanning = true;
-    try {
-      const scan = await api("GET", "/api/scan?game=" + encodeURIComponent(S.game));
-      S.scan = scan;
-      // Pre-select new mods and updates, but respect what the user unticked.
-      const valid = new Set();
-      for (const it of scan.items) for (const m of it.mods) {
-        const k = selKey(it, m);
-        valid.add(k);
-        if (m.checked && !S.unchecked.has(k)) S.sel.add(k);
-        if (!m.selectable) S.sel.delete(k);
-      }
-      for (const k of [...S.sel]) if (!valid.has(k)) S.sel.delete(k);
-    } catch (e) {
-      S.scan = { items: [], others: [], folders: [] };
-      showError(e, () => rescan());
-    } finally {
-      S.scanning = false;
-      render();
+    let scan, error;
+    try { scan = await api("GET", "/api/scan?game=" + encodeURIComponent(id)); } catch (e) { error = e; }
+    if (id !== S.game || no !== scanNo) return false;
+    S.scanning = false;
+    if (error) {
+      S.scan = S.scan || { items: [], others: [] };
+      showError(error, () => rescan());
+      return false;
     }
+    S.scan = { ...scan, items: (scan.items || []).filter((it) => it.mods?.length), others: scan.others || [] };
+    preselect();
+    render();
+    return true;
   }
 
   async function loadInstalled() {
     if (!S.game) return;
-    try {
-      S.installed = await api("GET", "/api/installed?game=" + encodeURIComponent(S.game));
-    } catch (e) {
-      S.installed = { items: [] };
-      showError(e);
+    const id = S.game, no = ++installedNo;
+    let inst, error;
+    try { inst = await api("GET", "/api/installed?game=" + encodeURIComponent(id)); } catch (e) { error = e; }
+    if (id !== S.game || no !== installedNo) return;
+    if (error) {
+      S.installed = S.installed || { items: [] };
+      showError(error);
+      return;
     }
+    S.installed = { ...inst, items: inst.items || [] };
+    // The hints about the game change with its mods (a loader is missing,
+    // the anti-cheat is on), so take them over as well.
+    if (inst.location) game().location = inst.location;
     render();
   }
 
   // Selection keys end up in HTML attributes, so they must be plain text.
   const selKey = (it, m) => encodeURIComponent(it.path) + "|" + encodeURIComponent(m.key);
 
+  // All mods in the list with their key and download.
+  const listed = () => (S.scan?.items || []).flatMap((it) => it.mods.map((m) => ({ it, m, k: selKey(it, m) })));
+
+  // Mods with the same group are alternatives (variants, or two downloads
+  // of the same mod): only one of them can be ticked.
+  const sameGroup = (a, b) => a.selectable && b.selectable && !!a.group && a.group === b.group;
+
+  // Ticks new mods and updates, but respects what the user chose.
+  function preselect() {
+    const mods = listed().filter((x) => x.m.selectable);
+    const ticked = [];
+    const tick = (x) => { if (!ticked.some((y) => y.k === x.k || sameGroup(x.m, y.m))) ticked.push(x); };
+    mods.filter((x) => S.picked.has(x.k)).forEach(tick);
+    mods.filter((x) => x.m.checked && !S.unchecked.has(x.k)).forEach(tick);
+    S.sel = new Set(ticked.map((x) => x.k));
+  }
+
+  function setTick(x, on) {
+    if (on) {
+      const before = listed().filter((y) => y.k !== x.k && sameGroup(x.m, y.m));
+      const other = before.find((y) => S.sel.has(y.k) && y.it.path !== x.it.path);
+      for (const y of before) setTick(y, false);
+      if (other) toast(t("toast_only_one", { file: other.it.file }));
+    }
+    S.sel[on ? "add" : "delete"](x.k);
+    S.picked[on ? "add" : "delete"](x.k);
+    S.unchecked[on ? "delete" : "add"](x.k);
+  }
+
+  // What the checkbox of a pack stands for: everything that is not
+  // installed yet, and one variant of each mod.
+  function packWanted(it) {
+    const mods = it.mods.filter((m) => m.selectable).map((m) => ({ it, m, k: selKey(it, m) }));
+    const fresh = mods.filter((x) => x.m.status !== "installed");
+    const rank = (x) => (S.sel.has(x.k) ? 0 : x.m.checked ? 1 : 2);
+    const wanted = [];
+    for (const x of fresh.length ? fresh : mods) {
+      const i = wanted.findIndex((y) => sameGroup(x.m, y.m));
+      if (i < 0) wanted.push(x);
+      else if (rank(x) < rank(wanted[i])) wanted[i] = x;
+    }
+    return wanted;
+  }
+
   async function enterMain() {
     S.view = "main";
     S.tab = "new";
     S.scan = null;
     S.installed = null;
+    S.showOthers = false;
+    S.typed = {};
     S.sel.clear();
+    S.picked.clear();
     S.unchecked.clear();
     render();
     await Promise.all([rescan(true), loadInstalled()]);
@@ -211,6 +300,15 @@
 
   function viewLoading() {
     return `${topBar()}<div class="empty"><div class="spinner"></div><span>${esc(t("loading"))}</span></div><div></div>`;
+  }
+
+  // The program cannot go on, for example because the address was opened
+  // without the key from the start address.
+  function viewStop() {
+    const noKey = S.stop.error === "no_key";
+    return `${topBar()}<div class="empty">${icon("warn")}<b>${esc(noKey ? t("no_key_title") : t("dialog_title"))}</b>
+      <span>${esc(errorText(S.stop))}</span>
+      ${noKey ? "" : `<button class="btn" data-action="start">${esc(t("retry"))}</button>`}</div><div></div>`;
   }
 
   // The label on a game tile: which kind of mods Any Install installs.
@@ -248,7 +346,7 @@
           <small>${esc(shownPath(l.modsDir))}</small>${custom}</div></div>`;
       }
       const input = S.pathInput === g.id
-        ? `<div class="field"><input id="path-${esc(g.id)}" placeholder="${esc(t("path_prompt"))}" autocomplete="off">
+        ? `<p class="hint">${esc(t("err.no_picker"))}</p><div class="field"><input id="path-${esc(g.id)}" placeholder="${esc(t("path_prompt"))}" aria-label="${esc(t("path_prompt"))}" autocomplete="off" spellcheck="false">
            <button class="btn" data-action="save-path" data-game="${esc(g.id)}">${esc(t("save"))}</button></div>` : "";
       return `<div class="tile missing" data-name="${esc(g.name.toLowerCase())}"${shown(g) ? "" : " hidden"}>${coverHTML(g)}
         <div class="tile-info"><b>${esc(g.name)}</b><span class="pill muted">${esc(t("not_found"))}</span>
@@ -296,7 +394,9 @@
 
   function kindMeta(m) {
     if (m.kind === "jar") {
-      return m.mcLabel ? t("mc_for", { loader: loaderName(m.loader), mc: m.mcLabel }) : t("mc_any", { loader: loaderName(m.loader) });
+      const loader = [...new Set(modLoaders(m).map((x) => loaderName(x.loader)))].join("/");
+      if (!loader) return "";
+      return m.mcLabel ? t("mc_for", { loader, mc: m.mcLabel }) : t("mc_any", { loader });
     }
     const label = m.kind && m.kind !== "mod" && m.kind !== "broken" ? t("kind_" + m.kind) : "";
     return label === m.name ? "" : label;
@@ -308,21 +408,26 @@
     return `<span class="pill ${esc(m.status)}">${esc(text)}</span>`;
   }
 
-  // The version requirement of the first Fabric mod that has no Fabric
-  // install yet, so the setup button picks a fitting Minecraft version.
+  // What the mods that wait for Fabric ask for: the setup picks a Minecraft
+  // version that fits as many of them as possible. The button names the
+  // version only if all agree.
   function fabricNeed() {
-    for (const it of S.scan?.items || []) for (const m of it.mods) {
-      if ((m.loader === "fabric" || m.loader === "quilt") && (m.notes || []).some((n) => n.code === "mc_needs_loader")) {
-        return { req: m.mcVersion || "", mc: m.mcLabel || "" };
-      }
-    }
-    return null;
+    const waits = (n) => n.code === "mc_needs_loader" && loaders(n.params?.loader).includes("fabric");
+    const mods = [...listed().map((x) => x.m), ...(S.installed?.items || [])].filter((m) => (m.notes || []).some(waits));
+    if (!mods.length) return null;
+    const labels = new Set(mods.map((m) => m.notes.find(waits).params.mc || ""));
+    return { req: [...new Set(mods.map(fabricReq).filter(Boolean))].join("\n"), mc: labels.size === 1 ? [...labels][0] : "" };
   }
+
+  // The game folder belongs to another launcher (Prism, CurseForge). Mod
+  // loaders are set up there.
+  const otherLauncher = () => (loc().notes || []).some((n) => n.code === "mc_other_launcher");
 
   // Hints about the game's folder (for example a Proton prefix that does
   // not exist yet) and, for Minecraft, the mod loaders.
   function gameBanners() {
-    const notes = (loc().notes || []).filter((n) => n.code !== "mc_loader_found" && (S.tab === "new" || n.code !== "hint_pick"));
+    const elsewhere = ["mc_loader_found", "mc_no_loader"]; // shown by minecraftBanner
+    const notes = (loc().notes || []).filter((n) => !elsewhere.includes(n.code) && (S.tab === "new" || n.code !== "hint_pick"));
     return notes.map(bannerHTML).join("") + minecraftBanner();
   }
 
@@ -342,11 +447,11 @@
   }
 
   // Minecraft: which mod loaders are set up, and a button to set up Fabric
-  // when there is none yet.
+  // when there is none yet or the mods need it.
   function minecraftBanner() {
     if (S.game !== "minecraft") return "";
     const found = (loc().notes || []).filter((n) => n.code === "mc_loader_found");
-    const hasFabric = found.some((n) => n.params.loader === "fabric" || n.params.loader === "quilt");
+    const hasFabric = otherLauncher() || found.some((n) => ["fabric", "quilt"].includes(n.params.loader));
     const need = fabricNeed();
     let out = "";
     if (found.length) {
@@ -354,61 +459,89 @@
     }
     if (!hasFabric && (need || !found.length)) {
       const label = need && need.mc ? t("fabric_setup_for", { mc: need.mc }) : t("fabric_setup");
-      out += `<div class="banner warn">${icon("warn")}<span>${esc(t("note.mc_no_loader"))}<br><small>${esc(t("fabric_hint"))}</small></span>
+      out += `<div class="banner warn">${icon("warn")}<span>${esc(t(found.length ? "fabric_missing" : "note.mc_no_loader"))}<br><small>${esc(t("fabric_hint"))}</small></span>
         <button class="btn" data-action="fabric" data-req="${esc(need ? need.req : "")}">${esc(label)}</button></div>`;
     }
     return out;
   }
 
+  // Name, version and variant of a mod.
+  function modName(m) {
+    const version = m.version && m.status !== "update" ? ` <span class="ver">${esc(m.version)}</span>` : "";
+    return `<span class="rname">${esc(m.name)}${version}${m.variant ? ` <span class="variant">${esc(m.variant)}</span>` : ""}</span>`;
+  }
+
+  // An installed mod can be installed once more, but only on request.
+  const againHTML = (can) => (can ? `<small>${esc(t("install_again"))}</small>` : "");
+
+  // The x that takes a dropped-in file off the list again.
+  const forgetHTML = (it) => it.imported
+    ? `<button class="iconbtn" data-action="forget-import" data-path="${esc(it.path)}" aria-label="${esc(t("forget_import"))}" title="${esc(t("forget_import"))}">${icon("x")}</button>` : "";
+
+  let groups = new Map(); // group -> the mods in it, filled by newList
+
   function modRow(it, m, sub) {
     const k = selKey(it, m);
     const on = S.sel.has(k);
+    const again = m.selectable && m.status === "installed";
     const meta = (sub ? [kindMeta(m)] : [it.imported ? t("imported") : it.file, fmtSize(it.size), fmtDate(it.modified), kindMeta(m)])
       .filter(Boolean).join(" · ");
-    const check = m.selectable ? `<span class="check ${on ? "" : "unchecked"}">${on ? icon("check") : ""}</span>` : `<span class="check disabled"></span>`;
+    const others = (groups.get(m.group) || []).filter((x) => x.k !== k && sameGroup(x.m, m));
+    const notes = notesOf(m);
+    if (others.some((x) => x.it.path !== it.path)) notes.unshift({ code: "only_one", level: "info" });
+    const check = m.selectable ? `<span class="check${on ? "" : " unchecked"}${others.length ? " round" : ""}">${on ? icon("check") : ""}</span>` : `<span class="check disabled"></span>`;
     const attrs = m.selectable
-      ? `class="row selectable${sub ? " sub" : ""}" data-action="toggle-sel" data-sel="${esc(k)}" role="checkbox" aria-checked="${on}" tabindex="0"`
+      ? `class="row selectable${sub ? " sub" : ""}${again && !on ? " again" : ""}" data-action="toggle-sel" data-sel="${esc(k)}" role="checkbox" aria-checked="${on}" tabindex="0"`
       : `class="row off${sub ? " sub" : ""}"`;
     return `<div ${attrs}>${check}<span class="ftype">${sub ? "" : esc(it.kind === "dir" ? t("folder") : it.kind)}</span>
-      <span class="rtext"><span class="rname">${esc(m.name)}${m.version && m.status !== "update" ? ` <span class="muted" style="font-weight:400;color:var(--muted)">${esc(m.version)}</span>` : ""}</span>
-      ${meta ? `<span class="rmeta">${esc(meta)}</span>` : ""}${notesHTML(m.notes)}</span>
-      <span class="rside">${statusPill(m)}</span></div>`;
+      <span class="rtext">${modName(m)}
+      ${meta ? `<span class="rmeta">${esc(meta)}</span>` : ""}${notesHTML(notes)}</span>
+      <span class="rside"><span class="state">${statusPill(m)}${againHTML(again)}</span>${sub ? "" : forgetHTML(it)}</span></div>`;
   }
 
-  const packName = (it) => it.kind === "dir" ? it.file : it.file.replace(/\.(zip|7z|rar|jar|mrpack)$/i, "");
+  // The name without the ending of an archive.
+  const baseName = (file) => file.replace(/(\.(?:7z|zip))\.001$/i, "$1").replace(/\.[^.]+$/, (ext) => (ARCHIVES.includes(ext.slice(1).toLowerCase()) ? "" : ext));
 
   // A download with several mods (an overhaul pack) is one row with one
   // checkbox for all of them; it can be opened to pick single mods.
+  // Variants are always shown below it, because only one can be installed.
   function packRow(it) {
-    const sel = it.mods.filter((m) => m.selectable);
-    const nOn = sel.filter((m) => S.sel.has(selKey(it, m))).length;
-    const state = !sel.length ? "disabled" : !nOn ? "unchecked" : nOn === sel.length ? "on" : "partial";
+    const wanted = packWanted(it);
+    const isOn = (x) => S.sel.has(x.k);
+    const state = !wanted.length ? "disabled" : wanted.every(isOn) ? "on"
+      : it.mods.some((m) => S.sel.has(selKey(it, m))) ? "partial" : "unchecked";
     const check = state === "disabled" ? `<span class="check disabled"></span>`
       : `<span class="check ${state === "on" ? "" : state}">${state === "on" ? icon("check") : state === "partial" ? icon("minus") : ""}</span>`;
     const meta = [it.imported ? t("imported") : it.file, fmtSize(it.size), fmtDate(it.modified), t("pack_contains", { n: it.mods.length })]
       .filter(Boolean).join(" · ");
     // Each hint once for the whole pack.
     const seen = new Set();
-    const notes = it.mods.flatMap((m) => m.notes || []).filter((n) => {
+    const notes = it.mods.flatMap(notesOf).filter((n) => {
       const key = n.level + noteText(n);
       return seen.has(key) ? false : seen.add(key);
     });
+    const variants = it.mods.filter((m) => it.mods.some((o) => o !== m && sameGroup(o, m)));
+    if (variants.length) notes.unshift({ code: "variants", level: "info" });
     const statuses = it.mods.map((m) => m.status);
     const status = ["update", "new", "older", "installed", "unsupported"].find((s) => statuses.includes(s)) || "new";
+    const again = state !== "disabled" && status === "installed";
     const open = S.open.has(it.path);
     const attrs = state === "disabled" ? `class="row off"`
-      : `class="row selectable" data-action="toggle-pack" data-path="${esc(it.path)}" role="checkbox" aria-checked="${state === "on" ? "true" : state === "partial" ? "mixed" : "false"}" tabindex="0"`;
-    let html = `<div ${attrs}>${check}<span class="ftype">${esc(it.kind === "dir" ? t("folder") : it.kind)}</span>
-      <span class="rtext"><span class="rname">${esc(packName(it))}</span><span class="rmeta">${esc(meta)}</span>${notesHTML(notes)}
-        <span><button class="link" data-action="toggle-open" data-path="${esc(it.path)}">${esc(open ? t("hide_mods") : t("show_mods", { n: it.mods.length }))}</button></span></span>
-      <span class="rside"><span class="pill ${esc(status)}">${esc(t("st_" + status))}</span></span></div>`;
-    if (open) html += `<div class="sublist">${it.mods.map((m) => modRow(it, m, true)).join("")}</div>`;
-    return html;
+      : `class="row selectable${again && state === "unchecked" ? " again" : ""}" data-action="toggle-pack" data-path="${esc(it.path)}" role="checkbox" aria-checked="${state === "on" ? "true" : state === "partial" ? "mixed" : "false"}" tabindex="0"`;
+    const more = variants.length < it.mods.length
+      ? `<span><button class="link" data-action="toggle-open" data-path="${esc(it.path)}">${esc(open ? t("hide_mods") : t("show_mods", { n: it.mods.length }))}</button></span>` : "";
+    const shown = open ? it.mods : variants;
+    return `<div ${attrs}>${check}<span class="ftype">${esc(it.kind === "dir" ? t("folder") : it.kind)}</span>
+      <span class="rtext"><span class="rname">${esc(baseName(it.file))}</span><span class="rmeta">${esc(meta)}</span>${notesHTML(notes)}${more}</span>
+      <span class="rside"><span class="state"><span class="pill ${esc(status)}">${esc(t("st_" + status))}</span>${againHTML(again)}</span>${forgetHTML(it)}</span></div>
+      ${shown.length ? `<div class="sublist">${shown.map((m) => modRow(it, m, true)).join("")}</div>` : ""}`;
   }
 
   function newList() {
     if (!S.scan) return `<div class="empty"><div class="spinner"></div><span>${esc(t("scanning"))}</span></div>`;
     const g = game();
+    groups = new Map();
+    for (const x of listed()) groups.set(x.m.group, [...(groups.get(x.m.group) || []), x]);
     let rows = "";
     for (const it of S.scan.items) {
       rows += it.mods.length > 1 ? packRow(it) : modRow(it, it.mods[0], false);
@@ -421,9 +554,10 @@
       if (S.showOthers) {
         others += `<div class="list" style="margin-top:8px">` + S.scan.others.map((o) => `<div class="row off">
           <span class="check disabled"></span><span class="ftype">${esc(o.kind)}</span>
-          <span class="rtext"><span class="rname">${esc(o.file)}</span><span class="rmeta">${esc([fmtSize(o.size), fmtDate(o.modified)].filter(Boolean).join(" · "))}</span></span>
-          <span class="rside">${o.error ? `<span class="pill error">${esc(errorText({ error: o.error, params: { mod: o.file } }))}</span>` : `<span class="pill muted">${esc(t("no_mod"))}</span>`}
-          ${o.imported ? `<button class="iconbtn" data-action="forget-import" data-path="${esc(o.path)}" aria-label="${esc(t("remove"))}">${icon("x")}</button>` : ""}</span></div>`).join("") + `</div>`;
+          <span class="rtext"><span class="rname">${esc(o.file)}</span><span class="rmeta">${esc([fmtSize(o.size), fmtDate(o.modified)].filter(Boolean).join(" · "))}</span>
+          ${o.error ? `<div class="notes"><div class="note error">${icon("warn")}<span>${esc(errorText({ error: o.error }))}</span></div></div>` : ""}</span>
+          <span class="rside">${o.error ? `<span class="pill error">${esc(t("unreadable"))}</span>` : `<span class="pill muted">${esc(t("no_mod"))}</span>`}
+          ${forgetHTML(o)}</span></div>`).join("") + `</div>`;
       }
     }
     if (!rows) {
@@ -454,14 +588,13 @@
       <div class="drop">${icon("tray")}<span>${esc(t("drop"))}</span>
         <button class="btn" data-action="pick-file">${esc(t("pick_file"))}</button></div>
       <button class="btn-go" data-action="install" ${n ? "" : "disabled"}>${esc(label)}</button>
-      <input type="file" id="file-input" multiple accept=".zip,.7z,.rar,.jar,.mrpack" hidden>
     </footer>`;
   }
 
   function coopCard(pw) {
     return `<div class="card">
       <h3>${esc(t("coop_title"))}</h3><p>${esc(t("coop_text"))}</p>
-      <div class="field"><input id="coop-pw" value="${esc(pw || "")}" placeholder="${esc(t("coop_placeholder"))}" maxlength="64" autocomplete="off" spellcheck="false">
+      <div class="field"><input id="coop-pw" value="${esc(pw || "")}" placeholder="${esc(t("coop_placeholder"))}" aria-label="${esc(t("coop_title"))}" maxlength="64" autocomplete="off" spellcheck="false">
         <button class="btn" data-action="save-coop">${esc(t("save"))}</button></div>
     </div>`;
   }
@@ -496,7 +629,7 @@
              <button class="btn btn-danger" data-action="confirm-remove" data-id="${esc(it.id)}">${esc(t("remove"))}</button>
              <button class="btn-ghost" data-action="cancel-remove">${esc(t("cancel"))}</button></div>` : "";
         out += `<div class="mrow ${it.enabled ? "" : "off"}">${sw}
-          <span class="rtext"><span class="rname">${esc(it.name)}</span>${meta ? `<span class="rmeta">${esc(meta)}</span>` : ""}${notesHTML(it.notes)}</span>
+          <span class="rtext"><span class="rname">${esc(it.name)}</span>${meta ? `<span class="rmeta">${esc(meta)}</span>` : ""}${notesHTML(notesOf(it))}</span>
           <span class="rside">${side}</span>${confirm}</div>`;
       }
       out += `</div>`;
@@ -506,8 +639,10 @@
 
   function undoLabel() {
     const last = S.installed?.last;
-    if (!last) return t("undo_last");
+    if (!last || !I18N.de["undo_" + last.action]) return t("undo_last");
     const mods = (last.mods || []).slice(0, 2).join(", ") + ((last.mods || []).length > 2 ? " …" : "");
+    // Cut off in the middle, for example because the PC was turned off.
+    if (last.unfinished) return t("undo_what", { what: t("undo_unfinished", { mods }) });
     return t("undo_what", { what: t("undo_" + last.action, { mods }) });
   }
 
@@ -541,15 +676,23 @@
       if (g) g.items.push(x); else groups.push({ source: x.source, file: x.file, items: [x] });
     }
     const n = r.installed.length;
+    const doneText = (x) => {
+      if (x.status === "installed") return t("done_again");
+      if (x.status === "older") return x.version ? t("done_older_v", { v: x.version }) : t("done_older");
+      if (x.status === "update") return x.version ? t("done_update_v", { v: x.version }) : t("done_update");
+      return x.replaced ? t("done_replaced") : t("done_new");
+    };
     const list = groups.map((g) => {
       if (g.items.length > 1) {
-        const name = g.file.replace(/\.(zip|7z|rar|jar|mrpack)$/i, "");
-        return `<li>${icon("check")}<b>${esc(name)}</b><span class="muted">${esc(t("done_pack", { n: g.items.length }))}</span></li>`;
+        return `<li>${icon("check")}<b>${esc(baseName(g.file))}</b><span class="muted">${esc(t("done_pack", { n: g.items.length }))}</span></li>`;
       }
       const x = g.items[0];
-      const what = x.status === "update" || x.status === "older"
-        ? (x.version ? t("done_update_v", { v: x.version }) : t("done_update")) : t("done_new");
-      return `<li>${icon("check")}<b>${esc(x.name)}</b><span class="muted">${esc(what)}</span></li>`;
+      return `<li>${icon("check")}<b>${esc(x.name)}</b><span class="muted">${esc(doneText(x))}</span></li>`;
+    }).join("");
+    // Chosen, but left out because it would have replaced another chosen mod.
+    const skipped = r.skipped.map((x) => {
+      const key = "skipped_" + x.reason;
+      return `<div class="banner info">${icon("info")}<span>${esc(t(I18N.de[key] ? key : "skipped", { mod: [x.name, x.version].filter(Boolean).join(" ") }))}</span></div>`;
     }).join("");
     const tip = bannerHTML;
     // Warnings come before the start button, general tips after it.
@@ -560,115 +703,239 @@
     const launch = r.canLaunch
       ? `<button class="btn-go" data-action="launch">${icon("play", "solid")}${esc(t("start_game", { game: game().name }))}</button>` : "";
     return `${topBar()}<div class="done">
-      <div class="bigcheck">${icon("check")}</div>
-      <h1 class="h1">${esc(n === 1 ? t("done_1") : t("done_n", { n }))}</h1>
+      ${n ? `<div class="bigcheck">${icon("check")}</div>` : ""}
+      <h1 class="h1">${esc(n === 0 ? t("done_0") : n === 1 ? t("done_1") : t("done_n", { n }))}</h1>
       <ul class="donelist">${list}</ul>
+      ${skipped}
       ${warnings}${coop}
       <div class="actions">${launch}<button class="btn-ghost" data-action="back">${esc(t("back_to_list"))}</button></div>
       ${infos}
     </div><div></div>`;
   }
 
+  // ---------- drawing ----------
+
+  // What has the focus inside root: the id or the data attributes of the
+  // element, which are the same after drawing again, and the cursor.
+  const nameOf = (el) => el.id || JSON.stringify({ ...el.dataset });
+  function focusIn(root) {
+    const el = document.activeElement;
+    return el && el !== root && root.contains(el) ? { name: nameOf(el), from: el.selectionStart, to: el.selectionEnd } : null;
+  }
+  function focusAgain(root, f) {
+    const el = [...root.querySelectorAll("[id],[data-action]")].find((x) => nameOf(x) === f.name);
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    if (f.from != null) el.setSelectionRange(f.from, f.to);
+  }
+
+  // Replaces the content of root if it is different. Typed text, the focus
+  // and the cursor stay.
+  const drawn = new Map();
+  function draw(root, html) {
+    if (drawn.get(root) === html) return false;
+    const focus = focusIn(root);
+    drawn.set(root, html);
+    root.innerHTML = html;
+    for (const el of root.querySelectorAll(".field input")) if (el.id in S.typed) el.value = S.typed[el.id];
+    if (focus) focusAgain(root, focus);
+    return true;
+  }
+  // Forgets typed text, so the field shows the saved value again.
+  function untype(id) {
+    delete S.typed[id];
+    drawn.clear();
+  }
+
+  function dialogHTML(d) {
+    const buttons = d.go
+      ? `<button class="btn-ghost" data-action="dialog-ok">${esc(t("cancel"))}</button><button class="btn-go" data-action="dialog-go">${esc(d.go.label)}</button>`
+      : `${d.retry ? `<button class="btn" data-action="dialog-retry">${esc(t("retry"))}</button>` : ""}<button class="btn-go" data-action="dialog-ok">${esc(t("ok"))}</button>`;
+    return `<h2 class="${d.title ? "info" : ""}">${icon(d.title ? "info" : "warn")}${esc(d.title || t("dialog_title"))}</h2><p>${esc(d.text)}</p>
+      ${d.path ? `<p class="path">${esc(d.path)}</p>` : ""}
+      ${d.detail ? `<details><summary>${esc(t("details"))}</summary><pre>${esc(d.detail)}</pre></details>` : ""}
+      <div class="actions">${buttons}</div>`;
+  }
+
+  function folderHTML() {
+    const folders = (S.state.extraFolders || []).map((f) => `<div class="frow"><span>${esc(shownPath(f))}</span>
+      <button class="iconbtn" data-action="remove-folder" data-path="${esc(f)}" aria-label="${esc(t("remove"))}">${icon("x")}</button></div>`).join("");
+    const input = S.folderInput ? `<p class="hint">${esc(t("err.no_picker"))}</p>
+      <div class="field"><input id="folder-path" placeholder="${esc(t("folder_prompt"))}" aria-label="${esc(t("folder_prompt"))}" autocomplete="off" spellcheck="false">
+      <button class="btn" data-action="save-folder">${esc(t("save"))}</button></div>` : "";
+    return `<h2>${esc(t("folders_title"))}</h2><p>${esc(t("folders_text"))}</p>
+      <div class="folders"><div class="frow"><span>${esc(shownPath(S.state.downloads))}</span></div>${folders}</div>${input}
+      <div class="actions"><button class="btn" data-action="add-folder">${icon("plus")}${esc(t("add_folder"))}</button>
+        <button class="btn-go" data-action="close-folders">${esc(t("close"))}</button></div>`;
+  }
+
+  let covered = null; // what had the focus when the page was covered
   function renderOverlay() {
     let html = "";
     if (S.busy) {
-      html += `<div class="scrim" aria-live="polite"><div class="busy"><div class="spinner"></div><span>${esc(S.busy)}</span>${S.busyHint ? `<small>${esc(S.busyHint)}</small>` : ""}</div></div>`;
-    } else if (S.dialog) {
-      const d = S.dialog;
-      html += `<div class="scrim" role="dialog" aria-modal="true"><div class="dialog">
-        <h2>${icon("warn")}${esc(t("dialog_title"))}</h2><p>${esc(d.text)}</p>
-        ${d.detail ? `<details><summary>${esc(t("details"))}</summary><pre>${esc(d.detail)}</pre></details>` : ""}
-        <div class="actions">${d.retry ? `<button class="btn" data-action="dialog-retry">${esc(t("retry"))}</button>` : ""}
-          <button class="btn-go" data-action="dialog-ok">${esc(t("ok"))}</button></div></div></div>`;
-    } else if (S.folderPanel) {
-      const folders = (S.state.extraFolders || []).map((f) => `<div class="frow"><span>${esc(shownPath(f))}</span>
-        <button class="iconbtn" data-action="remove-folder" data-path="${esc(f)}" aria-label="${esc(t("remove"))}">${icon("x")}</button></div>`).join("");
-      const input = S.folderInput ? `<div class="field"><input id="folder-path" placeholder="${esc(t("path_prompt"))}" autocomplete="off">
-        <button class="btn" data-action="save-folder">${esc(t("save"))}</button></div>` : "";
-      html += `<div class="scrim" role="dialog" aria-modal="true"><div class="dialog">
-        <h2>${esc(t("folders_title"))}</h2><p>${esc(t("folders_text"))}</p>
-        <div class="folders"><div class="frow"><span>${esc(shownPath(S.state.downloads))}</span></div>${folders}</div>${input}
-        <div class="actions"><button class="btn" data-action="add-folder">${icon("plus")}${esc(t("add_folder"))}</button>
-          <button class="btn-go" data-action="close-folders">${esc(t("close"))}</button></div></div></div>`;
+      html = `<div class="scrim" aria-live="polite"><div class="busy"><div class="spinner"></div><span>${esc(S.busy)}</span>${S.busyHint ? `<small>${esc(S.busyHint)}</small>` : ""}</div></div>`;
+    } else if (S.dialog || S.folderPanel) {
+      html = `<div class="scrim" role="dialog" aria-modal="true"><div class="dialog">${S.dialog ? dialogHTML(S.dialog) : folderHTML()}</div></div>`;
     }
-    if (S.toast) html += `<div class="toast" role="status">${icon("check")}<span>${esc(S.toast)}</span></div>`;
-    $overlay.innerHTML = html;
-    const primary = $overlay.querySelector(".dialog .btn-go");
-    if (primary && !$overlay.contains(document.activeElement)) primary.focus();
+    // Nothing on the page can be used while it is covered or an action is
+    // running, not even with the keyboard.
+    const cover = !!html || S.running;
+    if (cover && !$app.inert) covered = focusIn($app);
+    const uncover = !cover && $app.inert;
+    $app.inert = cover;
+    draw($overlay, html);
+    if (html && !focusIn($overlay)) $overlay.querySelector("#folder-path, .dialog .btn-go")?.focus();
+    if (uncover && covered && !focusIn($app)) focusAgain($app, covered);
   }
 
   let lastView = "";
   function render() {
+    if ((S.view === "main" || S.view === "done") && !game()) S.view = "pick";
     const scroller = $app.querySelector(".content, .pick, .done");
     const scroll = scroller ? scroller.scrollTop : 0;
     const viewKey = S.view + ":" + S.tab + ":" + S.game;
+    const views = { loading: viewLoading, pick: viewPick, done: viewDone, main: viewMain, stop: viewStop };
     $app.className = "app" + (S.view === "main" ? "" : " simple");
-    if (S.view === "loading") $app.innerHTML = viewLoading();
-    else if (S.view === "pick") $app.innerHTML = viewPick();
-    else if (S.view === "done") $app.innerHTML = viewDone();
-    else $app.innerHTML = viewMain();
-    const again = $app.querySelector(".content, .pick, .done");
-    if (again && viewKey === lastView) again.scrollTop = scroll;
+    if (draw($app, views[S.view]())) {
+      const again = $app.querySelector(".content, .pick, .done");
+      if (again && viewKey === lastView) again.scrollTop = scroll;
+    }
     lastView = viewKey;
     document.title = S.game && game() && S.view !== "pick" ? "Any Install · " + game().name : "Any Install";
+    document.body.dataset.drop = t("drop_short");
     renderOverlay();
   }
 
   // ---------- actions ----------
 
+  // Errors that go away by waiting or closing something: offer to try again.
+  const PASSING = ["in_use", "busy", "game_running", "disk_full", "offline"];
+
+  // Runs one action. The page is locked until it is finished, so a double
+  // click or a second Enter never sends a request twice.
   async function run(busyText, fn, retry) {
+    if (S.running) return false;
+    S.running = true;
     S.busy = busyText || "";
-    if (busyText) renderOverlay();
-    try {
-      await fn();
-    } catch (e) {
-      S.busyHint = "";
-      showError(e, retry);
-      return false;
-    }
+    renderOverlay();
+    // Short actions do not flash a message, but nobody waits without one.
+    const slow = setTimeout(() => { if (!S.busy) { S.busy = t("loading"); renderOverlay(); } }, 500);
+    let error = null;
+    try { await fn(); } catch (e) { error = e; }
+    clearTimeout(slow);
+    S.running = false;
     S.busy = "";
     S.busyHint = "";
+    if (error) {
+      showError(error, retry || (PASSING.includes(error.error) ? () => run(busyText, fn) : null));
+      // The list may be out of date (changed in a second window or by hand).
+      if (S.view === "main" && S.tab === "mine" && !["offline_app", "no_key"].includes(error.error)) loadInstalled();
+      return false;
+    }
     render();
     return true;
   }
 
   async function install() {
     const items = selectedItems();
-    if (!items.length) return;
+    if (!items.length || S.running) return;
     const paths = selectedDownloads();
     const busy = items.length === 1 ? t("installing_1") : t("installing_n", { n: items.length });
-    // Big packs take a while to unpack; say so, so nobody closes the window.
+    // Big packs take a while to unpack; say so, so nobody thinks it hangs.
     const total = S.scan.items.filter((it) => paths.has(it.path)).reduce((sum, it) => sum + (it.size || 0), 0);
-    S.busyHint = total > 500 * 1024 * 1024 ? t("big_download", { size: fmtSize(total) }) : "";
+    S.busyHint = (total > 500 * 1024 * 1024 ? t("big_download", { size: fmtSize(total) }) + " " : "") + t("install_goes_on");
     await run(busy, async () => {
       const res = await api("POST", "/api/install", { game: S.game, items });
-      S.result = res;
-      for (const it of items) S.unchecked.delete(selKey(it, it));
+      S.result = { ...res, installed: res.installed || [], skipped: res.skipped || [] };
+      for (const it of items) {
+        const k = selKey(it, it);
+        for (const set of [S.sel, S.picked, S.unchecked]) set.delete(k);
+      }
       S.view = "done";
       S.installed = null;
       await loadInstalled();
     }, install);
   }
 
+  // Takes over dropped or chosen files and says what became of them.
   async function importFiles(files) {
-    const list = [...files];
-    for (const f of list) {
-      const ext = (f.name.split(".").pop() || "").toLowerCase();
-      if (!["zip", "7z", "rar", "jar", "mrpack"].includes(ext)) {
-        showError({ error: "unsupported_file", params: { file: f.name } });
+    if (S.view === "stop" || !files.length) return;
+    if (S.running) { toast(t("please_wait")); return; }
+    const usable = (f) => FILE_TYPES.includes((f.name.split(".").pop() || "").toLowerCase());
+    const refused = files.filter((f) => !usable(f)).map((f) => f.name);
+    const problems = refused.length === 1 ? [t("err.unsupported_file", { file: refused[0] })]
+      : refused.length ? [t("err.unsupported_files", { files: refused.slice(0, 5).join(", ") + (refused.length > 5 ? " …" : "") })] : [];
+    const added = [];
+    let listNew = false;
+    if (files.length > refused.length) {
+      const ok = await run(t("loading"), async () => {
+        for (const f of files.filter(usable)) {
+          S.busy = t("importing", { file: f.name });
+          renderOverlay();
+          const res = await api("POST", "/api/import?name=" + encodeURIComponent(f.name), f, true);
+          added.push({ file: f.name, path: (res.path || "").toLowerCase() });
+        }
+        if (S.view !== "main" && S.view !== "done") return;
+        S.view = "main";
+        S.tab = "new";
+        S.showOthers = false;
+        listNew = await rescan(true);
+      });
+      if (!ok) { // the files before the failed one are there already
+        if (S.view === "main" && added.length) rescan(true);
         return;
       }
     }
-    for (const f of list) {
-      const ok = await run(t("importing", { file: f.name }), () => api("POST", "/api/import?name=" + encodeURIComponent(f.name), f, true));
-      if (!ok) return;
+    let known = "";
+    if (listNew) {
+      const at = (list, a) => list.find((x) => x.path.toLowerCase() === a.path);
+      for (const a of added) {
+        if (at(S.scan.items, a)) continue;
+        const o = at(S.scan.others, a);
+        if (!o) { known = a.file; continue; } // the same mod is in the list already
+        S.showOthers = true;
+        problems.push(o.error ? errorText({ error: o.error, params: { mod: a.file } }) : t("import_no_mod", { file: a.file, game: game().name }));
+      }
     }
-    if (S.view !== "main") { S.view = "main"; }
-    S.tab = "new";
-    await rescan(true);
+    if (problems.length) S.dialog = { text: problems.join("\n") };
+    render();
+    if (listNew) $app.querySelector(".content")?.scrollTo(0, 0);
+    if (added.length && S.view === "pick") toast(t(added.length === 1 ? "import_pick_game" : "import_pick_game_n"));
+    else if (known && !problems.length) toast(t("import_known", { file: known }));
+  }
+
+  // Sets up Fabric for a Minecraft version that fits req.
+  async function setupFabric(req) {
+    await run(t("fabric_busy"), async () => {
+      const res = await api("POST", "/api/fabric", { req, mc: "" });
+      await loadState();
+      await Promise.all([rescan(true), loadInstalled()]);
+      toast(t("toast_fabric", { profile: res.profile, mc: res.mc }));
+    }, () => setupFabric(req));
+  }
+
+  // Asks for a folder with the picker of the system. It can take seconds to
+  // appear and open behind the window, so the page stays usable, but there
+  // is never a second one.
+  let picking = false;
+  async function pickFolder(path, body, done, noPicker) {
+    toast(t("picker_opens"));
+    if (picking) return;
+    picking = true;
+    try {
+      done(await api("POST", path, { ...body, pick: true }));
+      render();
+    } catch (e) {
+      if (e.error === "no_picker") noPicker();
+      else if (e.error !== "cancelled") showError(e);
+    } finally {
+      picking = false;
+      $toast.innerHTML = "";
+    }
   }
 
   const actions = {
+    start,
     lang(el) {
       S.lang = el.dataset.lang;
       S.langChosen = true;
@@ -681,24 +948,19 @@
       api("POST", "/api/settings", { game: S.game }).catch(() => {});
       await enterMain();
     },
-    async "choose-path"(el) {
+    "choose-path"(el) {
       const id = el.dataset.game;
       const g = S.state.games.find((x) => x.id === id);
-      try {
-        await api("POST", "/api/game-path", { game: id, pick: true, title: t("choose_folder_title", { game: g.name }) });
-        await loadState();
-        render();
-      } catch (e) {
-        if (e.error === "no_picker") { S.pathInput = id; render(); $app.querySelector("#path-" + id)?.focus(); }
-        else if (e.error !== "cancelled") showError(e);
-      }
+      return pickFolder("/api/game-path", { game: id, title: t("choose_folder_title", { game: g.name }) },
+        () => loadState().then(render, showError),
+        () => { S.pathInput = id; render(); document.getElementById("path-" + id)?.focus(); });
     },
     async "save-path"(el) {
       const id = el.dataset.game;
-      const v = $app.querySelector("#path-" + id)?.value || "";
       await run("", async () => {
-        await api("POST", "/api/game-path", { game: id, path: v });
+        await api("POST", "/api/game-path", { game: id, path: document.getElementById("path-" + id)?.value || "" });
         S.pathInput = "";
+        untype("path-" + id);
         await loadState();
       });
     },
@@ -710,6 +972,8 @@
     },
     async "change-game"() {
       S.view = "pick";
+      scanNo++; installedNo++; // answers for the old game are not needed anymore
+      S.scanning = false;
       render();
       await loadState().catch(() => {});
       render();
@@ -717,25 +981,23 @@
     tab(el) {
       S.tab = el.dataset.tab;
       S.confirm = "";
+      S.typed = {}; // text left behind must not look as if it was saved
       render();
       if (S.tab === "mine") loadInstalled();
       else rescan(true);
     },
     refresh() { rescan(); },
     "toggle-sel"(el) {
-      const k = el.dataset.sel;
-      if (S.sel.has(k)) { S.sel.delete(k); S.unchecked.add(k); } else { S.sel.add(k); S.unchecked.delete(k); }
+      const x = listed().find((x) => x.k === el.dataset.sel);
+      if (x) setTick(x, !S.sel.has(x.k));
       render();
     },
     "toggle-pack"(el) {
       const it = S.scan?.items.find((i) => i.path === el.dataset.path);
       if (!it) return;
-      const mods = it.mods.filter((m) => m.selectable);
-      const all = mods.every((m) => S.sel.has(selKey(it, m)));
-      for (const m of mods) {
-        const k = selKey(it, m);
-        if (all) { S.sel.delete(k); S.unchecked.add(k); } else { S.sel.add(k); S.unchecked.delete(k); }
-      }
+      const wanted = packWanted(it);
+      if (wanted.every((x) => S.sel.has(x.k))) listed().filter((x) => x.it === it).forEach((x) => setTick(x, false));
+      else wanted.forEach((x) => setTick(x, true));
       render();
     },
     "toggle-open"(el) {
@@ -748,7 +1010,7 @@
       try { await navigator.clipboard.writeText(el.dataset.text); toast(t("toast_copied")); } catch (e) { /* the text stays visible to copy by hand */ }
     },
     install,
-    "pick-file"() { $app.querySelector("#file-input")?.click(); },
+    "pick-file"() { $file.click(); },
     async "toggle-mod"(el) {
       const it = S.installed.items.find((i) => i.id === el.dataset.id);
       if (!it) return;
@@ -761,29 +1023,35 @@
     remove(el) { S.confirm = el.dataset.id; render(); },
     "cancel-remove"() { S.confirm = ""; render(); },
     async "confirm-remove"(el) {
+      const id = el.dataset.id;
       S.confirm = "";
       await run(t("loading"), async () => {
-        await api("POST", "/api/remove", { game: S.game, id: el.dataset.id });
+        await api("POST", "/api/remove", { game: S.game, id });
         await loadInstalled();
         toast(t("toast_removed"));
       });
     },
     async repair(el) {
+      const id = el.dataset.id;
       await run(t("loading"), async () => {
-        const res = await api("POST", "/api/repair", { game: S.game, id: el.dataset.id });
+        const res = await api("POST", "/api/repair", { game: S.game, id });
         await loadInstalled();
         toast(t("toast_repaired", { mods: (res.mods || []).join(", ") }));
       });
     },
     async undo() {
       await run(t("loading"), async () => {
-        await api("POST", "/api/undo", { game: S.game });
+        const res = await api("POST", "/api/undo", { game: S.game });
         await loadInstalled();
         rescan(true);
-        toast(t("toast_undone"));
+        // What the user changed since then was moved aside, not deleted.
+        if (res.saved) S.dialog = { title: t("toast_undone"), text: t("undo_saved"), path: shownPath(res.saved) };
+        else toast(t("toast_undone"));
       });
     },
-    "open-folder"() { api("POST", "/api/open", { game: S.game, what: "mods" }).catch((e) => showError(e)); },
+    async "open-folder"() {
+      await run("", () => api("POST", "/api/open", { game: S.game, what: "mods" }));
+    },
     async launch() {
       await run("", async () => {
         await api("POST", "/api/launch", { game: S.game });
@@ -791,55 +1059,58 @@
       });
     },
     async "save-coop"() {
-      const pw = $app.querySelector("#coop-pw")?.value || "";
+      const pw = document.getElementById("coop-pw")?.value || "";
       await run("", async () => {
         await api("POST", "/api/coop-password", { password: pw });
         if (S.installed?.coop) S.installed.coop.password = pw.trim();
-        loadInstalled();
+        untype("coop-pw");
+        await loadInstalled();
         toast(t("toast_saved"));
       });
     },
-    async fabric(el) {
-      await run(t("fabric_busy"), async () => {
-        const res = await api("POST", "/api/fabric", { req: el.dataset.req || "" });
-        await loadState();
-        await Promise.all([rescan(true), loadInstalled()]);
-        toast(t("toast_fabric", { profile: res.profile }));
-      });
+    fabric(el) { return setupFabric(el.dataset.req || ""); },
+    // One more Minecraft version for Fabric. All versions share one mods
+    // folder, which is not obvious, so ask first.
+    "fabric-more"(el) {
+      const { req, mc, have } = el.dataset;
+      S.dialog = {
+        title: t("fabric_setup_for", { mc }), text: t("fabric_more", { mc, have }) + "\n" + t("fabric_hint"),
+        go: { label: t("fabric_setup"), run: () => setupFabric(req) },
+      };
+      render();
     },
     folders() { S.folderPanel = true; S.folderInput = false; renderOverlay(); },
-    "close-folders"() { S.folderPanel = false; renderOverlay(); rescan(true); },
-    async "add-folder"() {
-      try {
-        const res = await api("POST", "/api/folders", { pick: true, title: t("add_folder") });
-        S.state.extraFolders = res.extraFolders || [];
-        renderOverlay();
-        render();
-      } catch (e) {
-        if (e.error === "no_picker") { S.folderInput = true; renderOverlay(); $overlay.querySelector("#folder-path")?.focus(); }
-        else if (e.error !== "cancelled") showError(e);
-      }
+    "close-folders"() { S.folderPanel = false; untype("folder-path"); render(); rescan(true); },
+    "add-folder"() {
+      return pickFolder("/api/folders", { title: t("add_folder") },
+        (res) => { S.state.extraFolders = res.extraFolders || []; },
+        () => { S.folderInput = true; renderOverlay(); document.getElementById("folder-path")?.focus(); });
     },
     async "save-folder"() {
-      const v = $overlay.querySelector("#folder-path")?.value || "";
-      try {
-        const res = await api("POST", "/api/folders", { add: v });
+      const add = document.getElementById("folder-path")?.value || "";
+      await run("", async () => {
+        const res = await api("POST", "/api/folders", { add });
         S.state.extraFolders = res.extraFolders || [];
         S.folderInput = false;
-        render();
-      } catch (e) { S.folderPanel = false; showError(e); }
+        untype("folder-path");
+      });
     },
     async "remove-folder"(el) {
-      const res = await api("POST", "/api/folders", { remove: el.dataset.path }).catch((e) => { showError(e); return null; });
-      if (res) { S.state.extraFolders = res.extraFolders || []; render(); }
+      await run("", async () => {
+        const res = await api("POST", "/api/folders", { remove: el.dataset.path });
+        S.state.extraFolders = res.extraFolders || [];
+      });
     },
     async "forget-import"(el) {
-      await api("POST", "/api/forget-imports", { path: el.dataset.path }).catch(() => {});
-      rescan(true);
+      await run("", async () => {
+        await api("POST", "/api/forget-imports", { path: el.dataset.path });
+        await rescan(true);
+      });
     },
-    back() { S.view = "main"; S.tab = "new"; render(); rescan(true); },
+    back() { S.view = "main"; S.tab = "new"; S.typed = {}; render(); rescan(true); },
     "dialog-ok"() { S.dialog = null; render(); },
     "dialog-retry"() { const r = S.dialog?.retry; S.dialog = null; render(); if (r) r(); },
+    "dialog-go"() { const go = S.dialog?.go; S.dialog = null; render(); if (go) go.run(); },
   };
 
   function onAction(ev) {
@@ -848,12 +1119,25 @@
     const fn = actions[el.dataset.action];
     if (fn) { ev.preventDefault(); fn(el, ev); }
   }
-  $app.addEventListener("click", onAction);
-  $overlay.addEventListener("click", onAction);
+  // Keeps typed text, so that drawing the page again does not lose it.
+  function onType(ev) {
+    if (ev.target.matches(".field input")) S.typed[ev.target.id] = ev.target.value;
+  }
+  for (const root of [$app, $overlay]) {
+    root.addEventListener("click", onAction);
+    root.addEventListener("input", onType);
+  }
   document.addEventListener("keydown", (ev) => {
     if ((ev.key === " " || ev.key === "Enter") && ev.target.matches?.('[role="checkbox"][data-action]')) onAction(ev);
-    if (ev.key === "Escape" && (S.dialog || S.folderPanel)) { S.dialog = null; S.folderPanel = false; render(); }
-    if (ev.key === "Enter" && ev.target.id === "coop-pw") actions["save-coop"]();
+    if (ev.key === "Escape" && !S.busy) {
+      if (S.dialog) actions["dialog-ok"]();
+      else if (S.folderPanel) actions["close-folders"]();
+    }
+    // Enter in a text field presses the button next to it.
+    if (ev.key === "Enter" && !ev.repeat && ev.target.matches?.(".field input")) {
+      ev.preventDefault();
+      ev.target.closest(".field").querySelector("[data-action]").click();
+    }
   });
   // Filtering the game list hides tiles instead of drawing the page again,
   // so the search field keeps the focus.
@@ -863,28 +1147,37 @@
     const f = S.pickFilter.trim().toLowerCase();
     for (const el of $app.querySelectorAll(".tile[data-name]")) el.hidden = !!f && !el.dataset.name.includes(f);
   });
-  $app.addEventListener("change", (ev) => {
-    if (ev.target.id === "file-input" && ev.target.files.length) importFiles(ev.target.files);
+  // The file field lies outside of the page that is drawn again and again:
+  // the file dialog of the system belongs to it while it is open.
+  $file.accept = FILE_TYPES.map((x) => "." + x).join(",");
+  $file.addEventListener("change", () => {
+    const files = [...$file.files];
+    $file.value = ""; // so the same file can be chosen again
+    importFiles(files);
   });
 
-  // Drag and drop of downloaded files onto the window.
-  let dragDepth = 0;
-  window.addEventListener("dragenter", (ev) => { if (ev.dataTransfer?.types.includes("Files")) { dragDepth++; document.body.classList.add("dragging"); } });
-  window.addEventListener("dragleave", () => { dragDepth = Math.max(0, dragDepth - 1); if (!dragDepth) document.body.classList.remove("dragging"); });
-  window.addEventListener("dragover", (ev) => { ev.preventDefault(); });
+  // Drag and drop of downloaded files onto the window. While a file is held
+  // over it, "dragover" comes again and again; when it stops, so does the hint.
+  let dragTimer = 0;
+  function dragging(on) {
+    clearTimeout(dragTimer);
+    document.body.classList.toggle("dragging", on);
+    if (on) dragTimer = setTimeout(() => dragging(false), 500);
+  }
+  window.addEventListener("dragover", (ev) => {
+    ev.preventDefault();
+    if (ev.dataTransfer?.types.includes("Files")) dragging(true);
+  });
   window.addEventListener("drop", (ev) => {
     ev.preventDefault();
-    dragDepth = 0;
-    document.body.classList.remove("dragging");
-    if (S.view === "main" || S.view === "done") {
-      if (ev.dataTransfer?.files?.length) importFiles(ev.dataTransfer.files);
-    }
+    dragging(false);
+    importFiles([...(ev.dataTransfer?.files || [])]);
   });
 
   // New downloads appear when the user comes back to the window.
   let lastFocusScan = 0;
   function maybeRescan() {
-    if (document.visibilityState !== "visible" || S.view !== "main" || S.busy || S.scanning) return;
+    if (document.visibilityState !== "visible" || S.view !== "main" || S.running || S.scanning) return;
     if (Date.now() - lastFocusScan < 3000) return;
     lastFocusScan = Date.now();
     if (S.tab === "new") rescan(true); else loadInstalled();
@@ -894,23 +1187,26 @@
 
   // Keep the program alive while the window is open.
   let failedPings = 0;
-  setInterval(async () => {
-    try { await api("GET", "/api/ping"); failedPings = 0; } catch (e) {
-      if (++failedPings === 3) showError({ error: "offline_app" });
+  async function ping() {
+    if (S.view === "stop") return;
+    try { await api("GET", "/api/ping?id=" + PAGE); failedPings = 0; } catch (e) {
+      if (e.error === "no_key" || ++failedPings === 3) showError(e);
     }
-  }, 5000);
-  api("GET", "/api/ping").catch(() => {});
-  window.addEventListener("pagehide", () => { navigator.sendBeacon("/api/bye?t=" + encodeURIComponent(TOKEN)); });
+  }
+  setInterval(ping, 5000);
+  ping();
+  window.addEventListener("pagehide", () => { navigator.sendBeacon("/api/bye?t=" + encodeURIComponent(TOKEN) + "&id=" + PAGE); });
 
   // ---------- start ----------
-  (async () => {
+  async function start() {
+    S.view = "loading";
     render();
     try {
       await loadState();
     } catch (e) {
-      S.view = "pick";
-      S.state = { games: [], steam: {}, extraFolders: [] };
-      showError(e);
+      S.view = "stop";
+      S.stop = e;
+      render();
       return;
     }
     const saved = S.state.game && S.state.games.find((g) => g.id === S.state.game && g.location.found);
@@ -921,5 +1217,6 @@
       S.view = "pick";
       render();
     }
-  })();
+  }
+  start();
 })();
