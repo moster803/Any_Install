@@ -457,3 +457,50 @@ func TestFailedOverhaulBringsTheOldOneBack(t *testing.T) {
 	}
 	w.want("after the failure", oldPack)
 }
+
+// Two overhauls often bring the same version of a library. Each download
+// has to be complete, no matter which one is chosen, and copies of a
+// download are still shown only once.
+func TestOverhaulsWithTheSameMod(t *testing.T) {
+	w := overhaulWorld(t)
+	same := func(id string, more ...string) map[string]string {
+		files := overhaul(id, "1.0", more...)
+		files["Mods/0-Lib/ModInfo.xml"] = info7d("0-Lib", "1.0")
+		return files
+	}
+	w.zip("Old.zip", 5*time.Hour, same("Old", "0-Guns"))
+	w.zip("New.zip", 3*time.Hour, same("New"))
+	w.zip("New (1).zip", 2*time.Hour, same("New"))
+	w.zip("Lib.zip", time.Hour, map[string]string{"0-Lib/ModInfo.xml": info7d("0-Lib", "1.0")})
+	var got []string
+	for _, x := range w.scan() {
+		got = append(got, x.File+"/"+x.Name)
+	}
+	sort.Strings(got)
+	want := "Lib.zip/0-Lib New (1).zip/0-Lib New (1).zip/New Old.zip/0-Guns Old.zip/0-Lib Old.zip/Old"
+	if s := strings.Join(got, " "); s != want {
+		t.Errorf("shown:\n got %s\nwant %s", s, want)
+	}
+	if got := w.tickedNames(); got != "New (1).zip/0-Lib New (1).zip/New" {
+		t.Errorf("ticked: %s", got)
+	}
+	var old []listed
+	for _, x := range w.scan() {
+		if x.File == "Old.zip" {
+			old = append(old, x)
+		}
+	}
+	w.install(old...)
+	w.want("the older download", "0-Guns:Old 0-Lib Old")
+	if got := w.tickedNames(); got != "" {
+		t.Errorf("ticked after the install: %s", got)
+	}
+	var neu []listed
+	for _, x := range w.scan() {
+		if x.File == "New (1).zip" {
+			neu = append(neu, x)
+		}
+	}
+	w.install(neu...)
+	w.want("then the newer one", "0-Lib New")
+}

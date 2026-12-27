@@ -1,8 +1,10 @@
 package server
 
 import (
+	"maps"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 
@@ -16,6 +18,10 @@ import (
 // dropped-in file, then the newest. Only mods with the same content are
 // merged, and never two of the same download: variants of a mod often
 // share its name and version, and the user has to see them all.
+//
+// An overhaul needs everything in its download, also what another download
+// has as well. Such a download is only left out as a whole, when another
+// one holds all of it.
 func dedupe(items []itemView, same func(a, b itemView, i, j int) bool) []itemView {
 	better := func(a, b itemView) bool {
 		if (a.Kind == "dir") != (b.Kind == "dir") {
@@ -36,16 +42,29 @@ func dedupe(items []itemView, same func(a, b itemView, i, j int) bool) []itemVie
 	shown := map[string][]ref{}
 	kept := make([][]modView, len(items))
 	for _, i := range order {
+		whole := isPack(items[i])
+		var rest []modView
+		var refs []ref
+		copies := map[int]int{} // how many of the mods another download has
 		for j, m := range items[i].Mods {
-			key := m.Kind + "|" + strings.ToLower(m.ModID)
 			twin := false
-			for _, r := range shown[key] {
-				twin = twin || r.item != i && same(items[r.item], items[i], r.mod, j)
+			for _, r := range shown[modKey(m)] {
+				if r.item != i && isPack(items[r.item]) == whole && same(items[r.item], items[i], r.mod, j) {
+					twin = true
+					copies[r.item]++
+				}
 			}
-			if !twin {
-				shown[key] = append(shown[key], ref{i, j})
-				kept[i] = append(kept[i], m)
+			if !twin || whole {
+				rest, refs = append(rest, m), append(refs, ref{i, j})
 			}
+		}
+		if whole && slices.Contains(slices.Collect(maps.Values(copies)), len(items[i].Mods)) {
+			continue
+		}
+		kept[i] = rest
+		for _, r := range refs {
+			key := modKey(items[i].Mods[r.mod])
+			shown[key] = append(shown[key], r)
 		}
 	}
 	out := []itemView{} // never nil: the interface expects a list
@@ -56,6 +75,13 @@ func dedupe(items []itemView, same func(a, b itemView, i, j int) bool) []itemVie
 		}
 	}
 	return out
+}
+
+func modKey(m modView) string { return m.Kind + "|" + strings.ToLower(m.ModID) }
+
+// isPack reports whether a download brings an overhaul.
+func isPack(it itemView) bool {
+	return slices.ContainsFunc(it.Mods, func(m modView) bool { return m.Overhaul })
 }
 
 // sameContent reports whether mod i of download a and mod j of download b
