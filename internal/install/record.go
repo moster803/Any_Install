@@ -130,6 +130,7 @@ func (tx *Tx) log(v any) error {
 // add notes a step before it is carried out, so it can be taken back even
 // if the program is ended in the middle of it.
 func (tx *Tx) add(e Entry) error {
+	e.From = tx.from
 	line := e
 	line.Dst = tx.m.short(e.Dst)
 	if err := tx.log(line); err != nil {

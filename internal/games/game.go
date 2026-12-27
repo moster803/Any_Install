@@ -63,6 +63,9 @@ type Found struct {
 	// Variant is the label of one of several alternatives in the same
 	// download, for example "Option A - Large".
 	Variant string `json:"variant,omitempty"`
+	// Overhaul: the mod changes the whole game (7 Days to Die), so it takes
+	// the place of another one, see MakeRoom.
+	Overhaul bool `json:"overhaul,omitempty"`
 	// Group joins alternatives of which only one may be installed at a
 	// time. Mods with the same ModID are alternatives in any case, so it is
 	// only needed for alternatives with different ids.
@@ -80,6 +83,7 @@ type Installed struct {
 	Kind      string   `json:"kind"`
 	Enabled   bool     `json:"enabled"`
 	Builtin   bool     `json:"builtin,omitempty"`
+	Overhaul  bool     `json:"overhaul,omitempty"` // see Found.Overhaul
 	CanToggle bool     `json:"canToggle"`
 	Loader    string   `json:"loader,omitempty"`
 	MCVersion string   `json:"mcVersion,omitempty"`

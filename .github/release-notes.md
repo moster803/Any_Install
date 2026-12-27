@@ -1,3 +1,11 @@
+## Neu in v0.4.0
+
+- **Ein neues Overhaul für 7 Days to Die ersetzt das alte von selbst.** Any Install entfernt dabei auch alle Mods, die das alte mitgebracht hat. Deine Spielstände und einzeln installierte Mods bleiben. Vor dem Installieren steht in der Liste, was wegkommt, und „Rückgängig“ holt alles zurück.
+- Das alte Overhaul liegt danach noch in der Sicherung. Unter „Meine Mods“ steht, wie viel Platz es belegt, und du kannst es dort endgültig löschen.
+- Ein Overhaul lässt sich mit allen seinen Mods auf einmal entfernen.
+- Liegen zwei Overhauls im Download-Ordner, ist nur das neuere angehakt.
+- Sind schon zwei Overhauls gleichzeitig eingeschaltet, weist Any Install darauf hin.
+
 ## Download
 
 | System | Datei |

@@ -279,9 +279,51 @@ Start-Sleep 3
 $started = Get-Content "$gameER\started.txt" -ErrorAction SilentlyContinue
 Check "the green button starts ersc_launcher.exe in the game folder" ($r.http -eq 200 -and $started -eq $gameER) "$($r | ConvertTo-Json -Compress) $started"
 
+Section "A new overhaul replaces the old one"
+function New-Overhaul([string]$file, [string]$name, [string[]]$brings, [int]$minutes) {
+    $fs = [IO.File]::Create($file); $z = [IO.Compression.ZipArchive]::new($fs, "Create")
+    foreach ($n in @($name) + $brings) {
+        $w = [IO.StreamWriter]::new($z.CreateEntry("Mods/$n/ModInfo.xml").Open()); $w.Write("<xml><Name value=`"$n`" /><DisplayName value=`"$n`" /><Version value=`"1.0`" /></xml>"); $w.Dispose()
+    }
+    foreach ($x in "items", "blocks", "recipes", "loot", "progression", "entityclasses", "entitygroups", "buffs", "quests") {
+        $w = [IO.StreamWriter]::new($z.CreateEntry("Mods/$name/Config/$x.xml").Open()); $w.Write("<configs>" + (" " * 300KB) + "</configs>"); $w.Dispose()
+    }
+    $z.Dispose(); $fs.Dispose()
+    (Get-Item $file).LastWriteTime = (Get-Date).AddMinutes($minutes)
+}
+Add-Type -AssemblyName System.IO.Compression
+New-Overhaul "$downloads\AlteWelt.zip" "AlteWelt" @("0-Kern", "0-Waffen") -60
+New-Overhaul "$downloads\NeueWelt.zip" "NeueWelt" @("0-Kern") 1
+$start = Snapshot @($home7d, $game7d)
+$r = Install "7dtd" "AlteWelt.zip"
+Check "install the first one" ($r.http -eq 200 -and @($r.installed).Count -eq 3) ($r | ConvertTo-Json -Compress -Depth 5)
+$before = Snapshot @($home7d, $game7d)
+$small = @(Installed "7dtd").Count - 3
+$ticked = @(foreach ($it in (Scan "7dtd").items) { if ($it.file -like "*Welt.zip") { foreach ($m in $it.mods) { if ($m.checked) { "$($it.file)/$($m.name)" } } } })
+Check "only the new one is ticked" (($ticked | Sort-Object) -join " " -eq "NeueWelt.zip/0-Kern NeueWelt.zip/NeueWelt") ($ticked -join " ")
+$h = [IO.File]::Open((Get-ChildItem $mods7d -Recurse -Filter ModInfo.xml | Where-Object { $_.Directory.Name -eq "0-Waffen" }).FullName, "Open", "Read", "None")
+$r = Install "7dtd" "NeueWelt.zip"
+$h.Close()
+Check "it stops while a file of the old one is open" ($r.error -eq "in_use") ($r | ConvertTo-Json -Compress -Depth 5)
+Same "nothing was changed" $before (Snapshot @($home7d, $game7d))
+$r = Install "7dtd" "NeueWelt.zip"
+Check "the old one goes with its mods" ($r.http -eq 200 -and $r.replaced.mod -eq "AlteWelt" -and $r.replaced.n -eq 3) ($r | ConvertTo-Json -Compress -Depth 5)
+$names = @(Installed "7dtd" | ForEach-Object name)
+Check "the other mods stay" ($names.Count -eq $small + 2 -and "NeueWelt" -in $names -and "0-Kern" -in $names -and "AlteWelt" -notin $names -and "0-Waffen" -notin $names) ($names -join ", ")
+$r = Api POST "/api/undo" @{ game = "7dtd" }
+Same "undo brings all of it back" $before (Snapshot @($home7d, $game7d))
+$null = Install "7dtd" "NeueWelt.zip"
+$kept = (Api GET "/api/installed?game=7dtd").kept
+$r = Api POST "/api/purge" @{ game = "7dtd"; id = $kept.id }
+$left = @(Get-ChildItem (Split-Path $mods7d) -Recurse -Force -Filter quests.xml | Where-Object { $_.FullName -match "AlteWelt|AnyInstall-Backup" })
+Check "its backup can be deleted" ($r.http -eq 200 -and $kept.mod -eq "AlteWelt" -and $left.Count -eq 0) "$($r | ConvertTo-Json -Compress) $($left.FullName)"
+$r = Api POST "/api/undo" @{ game = "7dtd" }
+$names = @(Installed "7dtd" | ForEach-Object name)
+Check "undo still takes the new one out" ($r.http -eq 200 -and $names.Count -eq $small) ($names -join ", ")
+Remove-Item "$downloads\AlteWelt.zip", "$downloads\NeueWelt.zip"
+
 Section "Long paths"
 $deep = "Tief/" + (("Unterordner-mit-langem-Namen-1234567890/" * 7)) + "datei.xml"
-Add-Type -AssemblyName System.IO.Compression
 $fs = [IO.File]::Create("$downloads\Tiefer Mod.zip"); $z = [IO.Compression.ZipArchive]::new($fs, "Create")
 $w = [IO.StreamWriter]::new($z.CreateEntry("Tief/ModInfo.xml").Open()); $w.Write('<xml><Name value="Tief" /><DisplayName value="Tief" /><Version value="1.0" /></xml>'); $w.Dispose()
 $w = [IO.StreamWriter]::new($z.CreateEntry($deep).Open()); $w.Write("<x/>"); $w.Dispose()

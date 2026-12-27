@@ -380,15 +380,7 @@ func (u *undoing) switchBack(done map[int]bool) error {
 // finish removes a change that is completely undone from the history.
 func (u *undoing) finish() {
 	m := u.m
-	if len(u.rest) > 0 {
-		h := m.History()
-		for i := range h {
-			if h[i].ID == u.r.ID && i+1 < len(h) {
-				older := h[i+1].ID
-				_ = m.writeMoves(older, append(m.readMoves(older), u.rest...))
-			}
-		}
-	}
+	m.passMoves(u.r.ID, u.rest)
 	if m.discard(u.r.ID) != nil {
 		// Some file is in use. Without these two it is out of the history.
 		os.Remove(filepath.Join(m.dir(u.r.ID), recordFile))
@@ -397,6 +389,21 @@ func (u *undoing) finish() {
 	if exists(u.bin()) {
 		u.r.SavedTo = u.bin()
 		m.pruneBin(u.r.ID)
+	}
+}
+
+// passMoves gives switches of mods to the change before id, which is about
+// to leave the history.
+func (m *Manager) passMoves(id string, moves []moveGroup) {
+	if len(moves) == 0 {
+		return
+	}
+	h := m.History()
+	for i := range h {
+		if h[i].ID == id && i+1 < len(h) {
+			older := h[i+1].ID
+			_ = m.writeMoves(older, append(m.readMoves(older), moves...))
+		}
 	}
 }
 

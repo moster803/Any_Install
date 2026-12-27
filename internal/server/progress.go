@@ -209,11 +209,20 @@ func sizeOf(src source, entries []archive.Entry, plan install.Plan) (bytes, file
 }
 
 // prepare finds out how much an install will write. What cannot be told
-// here, the install itself will find out.
-func (s *Server) prepare(g games.Game, loc games.Location, inst []games.Installed, root string, want []wantedMod, opened sources) *spaceError {
+// here, the install itself will find out. gone are mods the install takes
+// out first.
+func (s *Server) prepare(g games.Game, loc games.Location, inst, gone []games.Installed, root string, want []wantedMod, opened sources) *spaceError {
 	entries := map[string][]archive.Entry{}
 	var mods []modSize
-	var total int64
+	var total, moved int64
+	for _, it := range gone {
+		for _, p := range it.Paths {
+			if !sameDrive(root, p) { // has to be copied into the backup
+				moved += install.SizeOf(p)
+			}
+		}
+	}
+	inst = games.Without(inst, gone)
 	for _, x := range want {
 		plan, err := g.Plan(loc, inst, x.f)
 		if err != nil {
@@ -231,6 +240,9 @@ func (s *Server) prepare(g games.Game, loc games.Location, inst []games.Installe
 		if len(plan.Ops) > 0 {
 			mods = append(mods, modSize{plan.Ops[0].Dst, size + files*4096}) // every file fills whole blocks
 		}
+	}
+	if moved > 0 {
+		mods = append(mods, modSize{root, moved})
 	}
 	if err := roomFor(root, mods); err != nil {
 		return err

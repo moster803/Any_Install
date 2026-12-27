@@ -128,6 +128,7 @@
       code += loaders(n.params?.loader).includes("fabric") ? "" : "_manual";
       if (!p.mc) code += "_any";
     }
+    if (["replaces_overhaul", "overhaul_stay"].includes(code) && +p.n === 1) code += "_1";
     return t("note." + code, p);
   }
   // The notes of a mod. A note keeps the Minecraft version its mod asks
@@ -141,8 +142,10 @@
     if (!notes || !notes.length) return "";
     const more = (n) => n.code === "mc_wrong_version" && n.req && !otherLauncher() && loaders(n.params?.loader).includes("fabric")
       ? ` ${esc(t("or"))} <button class="link" data-action="fabric-more" data-req="${esc(n.req)}" data-mc="${esc(n.params.need)}" data-have="${esc(n.params.have)}">${esc(t("fabric_setup_for", { mc: n.params.need }))}</button>` : "";
+    const which = (n) => n.params?.names && +n.params.n > 1
+      ? ` <button class="link" data-action="show-names" data-names="${esc(n.params.names)}">${esc(t("which_mods"))}</button>` : "";
     return `<div class="notes">${notes.map((n) =>
-      `<div class="note ${esc(n.level)}">${icon(n.level === "info" ? "info" : "warn")}<span>${esc(noteText(n))}${more(n)}</span></div>`).join("")}</div>`;
+      `<div class="note ${esc(n.level)}">${icon(n.level === "info" ? "info" : "warn")}<span>${esc(noteText(n))}${more(n)}${which(n)}</span></div>`).join("")}</div>`;
   }
   // The text of an error. When the program says which mod it is about, its
   // name is always part of the text.
@@ -236,11 +239,14 @@
   // of the same mod): only one of them can be ticked.
   const sameGroup = (a, b) => a.selectable && b.selectable && !!a.group && a.group === b.group;
 
+  // Two downloads that each bring an overhaul are alternatives as a whole.
+  const otherOverhaul = (x, y) => x.it !== y.it && y.m.overhaul && x.it.mods.some((m) => m.overhaul);
+
   // Ticks new mods and updates, but respects what the user chose.
   function preselect() {
     const mods = listed().filter((x) => x.m.selectable);
     const ticked = [];
-    const tick = (x) => { if (!ticked.some((y) => y.k === x.k || sameGroup(x.m, y.m))) ticked.push(x); };
+    const tick = (x) => { if (!ticked.some((y) => y.k === x.k || sameGroup(x.m, y.m) || otherOverhaul(x, y))) ticked.push(x); };
     mods.filter((x) => S.picked.has(x.k)).forEach(tick);
     mods.filter((x) => x.m.checked && !S.unchecked.has(x.k)).forEach(tick);
     S.sel = new Set(ticked.map((x) => x.k));
@@ -250,8 +256,11 @@
     if (on) {
       const before = listed().filter((y) => y.k !== x.k && sameGroup(x.m, y.m));
       const other = before.find((y) => S.sel.has(y.k) && y.it.path !== x.it.path);
-      for (const y of before) setTick(y, false);
-      if (other) toast(t("toast_only_one", { file: other.it.file }));
+      const packs = x.m.overhaul ? listed().filter((y) => otherOverhaul(y, x)) : [];
+      const pack = packs.find((y) => S.sel.has(y.k));
+      for (const y of [...before, ...packs]) setTick(y, false);
+      if (pack) toast(t("toast_one_overhaul", { file: pack.it.file }));
+      else if (other) toast(t("toast_only_one", { file: other.it.file }));
     }
     S.sel[on ? "add" : "delete"](x.k);
     S.picked[on ? "add" : "delete"](x.k);
@@ -619,7 +628,7 @@
     if (!inst) return `<div class="empty"><div class="spinner"></div></div>`;
     let out = "";
     if (S.game === "eldenring" && inst.coop?.installed) out += coopCard(inst.coop.password);
-    out += gameBanners();
+    out += gameBanners() + keptBanner();
     if (!inst.items.length) {
       return out + `<div class="empty">${icon("tray")}<b>${esc(t("mine_empty_title"))}</b><span>${esc(t("mine_empty_text"))}</span></div>`;
     }
@@ -637,10 +646,16 @@
         const side = it.builtin
           ? `<span class="pill muted">${esc(t("builtin"))}</span>`
           : `${repair}<button class="iconbtn" data-action="remove" data-id="${esc(it.id)}" aria-label="${esc(t("remove"))}" title="${esc(t("remove"))}">${icon("trash")}</button>`;
-        const confirm = S.confirm === it.id
-          ? `<div class="confirm"><span>${esc(t("remove_q", { mod: it.name }))}</span>
+        const all = inst.overhauls?.[it.id] || []; // what came with an overhaul
+        const confirm = S.confirm !== it.id ? "" : all.length
+          ? `<div class="confirm"><span>${esc(plural(all.length - 1, "remove_all_q_1", "remove_all_q_n", { mod: it.name }))}
+               <button class="link" data-action="show-names" data-names="${esc(all.join("\n"))}">${esc(t("which_mods"))}</button></span>
+             <button class="btn btn-danger" data-action="confirm-remove" data-id="${esc(it.id)}" data-all="1">${esc(t("remove_all", { n: all.length }))}</button>
+             <button class="btn" data-action="confirm-remove" data-id="${esc(it.id)}">${esc(t("remove_only"))}</button>
+             <button class="btn-ghost" data-action="cancel-remove">${esc(t("cancel"))}</button></div>`
+          : `<div class="confirm"><span>${esc(t("remove_q", { mod: it.name }))}</span>
              <button class="btn btn-danger" data-action="confirm-remove" data-id="${esc(it.id)}">${esc(t("remove"))}</button>
-             <button class="btn-ghost" data-action="cancel-remove">${esc(t("cancel"))}</button></div>` : "";
+             <button class="btn-ghost" data-action="cancel-remove">${esc(t("cancel"))}</button></div>`;
         out += `<div class="mrow ${it.enabled ? "" : "off"}">${sw}
           <span class="rtext"><span class="rname">${esc(it.name)}</span>${meta ? `<span class="rmeta">${esc(meta)}</span>` : ""}${notesHTML(notesOf(it))}</span>
           <span class="rside">${side}</span>${confirm}</div>`;
@@ -650,13 +665,23 @@
     return out;
   }
 
+  // An overhaul that was taken out still lies in the backup, which can be
+  // many gigabytes.
+  function keptBanner() {
+    const k = S.installed?.kept;
+    if (!k) return "";
+    return `<div class="banner info">${icon("info")}<span>${esc(t("kept", { mod: k.mod, size: fmtSize(k.size, 1) || "0 MB" }))}</span>
+      <button class="btn" data-action="purge" data-id="${esc(k.id)}">${icon("trash")}${esc(t("purge"))}</button></div>`;
+  }
+
   function undoLabel() {
     const last = S.installed?.last;
     if (!last || !I18N.de["undo_" + last.action]) return t("undo_last");
     const mods = (last.mods || []).slice(0, 2).join(", ") + ((last.mods || []).length > 2 ? " …" : "");
     // Cut off in the middle, for example because the PC was turned off.
     if (last.unfinished) return t("undo_what", { what: t("undo_unfinished", { mods }) });
-    return t("undo_what", { what: t("undo_" + last.action, { mods }) });
+    const what = t("undo_" + last.action, { mods });
+    return t("undo_what", { what: last.old && last.action === "install" ? t("undo_brings_back", { what, mod: last.old }) : what });
   }
 
   function footMine() {
@@ -708,6 +733,9 @@
       return `<div class="banner info">${icon("info")}<span>${esc(t(I18N.de[key] ? key : "skipped", { mod: [x.name, x.version].filter(Boolean).join(" ") }))}</span></div>`;
     }).join("");
     const tip = bannerHTML;
+    const old = r.replaced;
+    const replaced = old ? `<div class="banner ok">${icon("trash")}<span>${esc(plural(old.n, "replaced_1", "replaced_n", { mod: old.mod }))}</span></div>` + keptBanner()
+      + (old.stay ? bannerHTML({ code: "overhaul_stay", level: "info", params: { n: old.stay } }) : "") : "";
     // Warnings come before the start button, general tips after it.
     const warnings = (r.tips || []).filter((n) => n.level === "warn").map(tip).join("");
     const infos = (r.tips || []).filter((n) => n.level !== "warn").map(tip).join("");
@@ -719,7 +747,7 @@
       ${n ? `<div class="bigcheck">${icon("check")}</div>` : ""}
       <h1 class="h1">${esc(n === 0 ? t("done_0") : n === 1 ? t("done_1") : t("done_n", { n }))}</h1>
       <ul class="donelist">${list}</ul>
-      ${skipped}
+      ${replaced}${skipped}
       ${warnings}${coop}
       <div class="actions">${launch}<button class="btn-ghost" data-action="back">${esc(t("back_to_list"))}</button></div>
       ${infos}
@@ -1082,6 +1110,10 @@
       else wanted.forEach((x) => setTick(x, true));
       render();
     },
+    "show-names"(el) {
+      S.dialog = { title: t("removed_together"), text: el.dataset.names };
+      render();
+    },
     "toggle-open"(el) {
       const p = el.dataset.path;
       if (S.open.has(p)) S.open.delete(p); else S.open.add(p);
@@ -1108,10 +1140,27 @@
       const id = el.dataset.id;
       S.confirm = "";
       await run(t("loading"), async () => {
-        await api("POST", "/api/remove", { game: S.game, id });
+        await api("POST", "/api/remove", { game: S.game, id, all: !!el.dataset.all });
         await loadInstalled();
         toast(t("toast_removed"));
       });
+    },
+    purge(el) {
+      const k = S.installed?.kept;
+      if (k?.id !== el.dataset.id) return;
+      const size = fmtSize(k.size, 1) || "0 MB";
+      S.dialog = {
+        title: t("purge_title"), text: t("purge_q", { mod: k.mod }),
+        go: {
+          label: t("purge"),
+          run: () => run(t("loading"), async () => {
+            await api("POST", "/api/purge", { game: S.game, id: k.id });
+            await loadInstalled();
+            toast(t("toast_purged", { size }));
+          }),
+        },
+      };
+      render();
     },
     async repair(el) {
       const id = el.dataset.id;

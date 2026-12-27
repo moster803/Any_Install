@@ -12,7 +12,7 @@ Drei Spiele kennt Any Install besonders gut:
 
 | Spiel | Was Any Install kann |
 |---|---|
-| **7 Days to Die** (Steam) | Mods (Ordner mit `ModInfo.xml`) richtig entpacken, egal wie das Archiv gebaut ist. Updates erkennen, falsch entpackte Mods reparieren, Hinweis bei Mods mit eigenem Code (EAC). |
+| **7 Days to Die** (Steam) | Mods (Ordner mit `ModInfo.xml`) richtig entpacken, egal wie das Archiv gebaut ist. Updates erkennen, falsch entpackte Mods reparieren, Hinweis bei Mods mit eigenem Code (EAC). Ein neues **Overhaul** ersetzt das alte samt allen Mods, die es mitgebracht hat. |
 | **Elden Ring** (Steam) | **Seamless Co-op** installieren und das gemeinsame Passwort setzen, das Passwort bleibt bei Updates erhalten. Dazu der Elden Mod Loader und DLL-Mods. Mods für Mod Engine 2 oder me3 (Mod Engine 3) werden erkannt, aber noch nicht installiert. |
 | **Minecraft Java** | `.jar`-Mods, Ressourcenpakete und Shader. Prüft, ob Mod-Loader und Minecraft-Version passen, und richtet **Fabric mit einem Klick** ein, auch für eine zweite Minecraft-Version. Gemacht für den offiziellen Minecraft Launcher. Ordner von Prism Launcher, MultiMC oder CurseForge kannst du in der Spielauswahl über **„Anderen Ordner wählen“** nehmen, den Mod-Loader richtest du dann aber dort ein. |
 
@@ -145,7 +145,8 @@ Ein Spiel in einem ungewöhnlichen Ordner kann man in der Spielauswahl selbst w�
 
 - **Installieren, Entfernen und Reparieren lassen sich rückgängig machen.** Bevor etwas ersetzt
   oder gelöscht wird, kommt es in den Ordner `AnyInstall-Backup` beim Spiel. Die letzten
-  10 Änderungen pro Spiel werden aufbewahrt.
+  10 Änderungen pro Spiel werden aufbewahrt. Ein altes Overhaul kann dort viele Gigabyte belegen: Unter
+  „Meine Mods“ steht dann, wie viel es ist, mit dem Knopf **„Endgültig löschen“**.
 - **„Rückgängig“ wirft nichts weg, was du seitdem geändert hast.** Hast du zum Beispiel eine
   Einstellungsdatei des Mods bearbeitet, liegt sie danach in `AnyInstall-Backup/bin`. Dort bleiben
   die letzten 5 solcher Fälle liegen.
@@ -178,9 +179,13 @@ im Ordner `AnyInstall-Daten` neben der Programmdatei.
 - **Passt die Mod-Version zum Spiel?** Die Spielversion steht im Hauptmenü. Große Mods wie Overhauls
   gibt es für jede Spielversion einzeln. Pakete mit kompletter Spielkopie für einen Mod-Launcher passen
   nur zu der Spielversion, die im Paket steckt. Any Install weist darauf hin.
-- **Overhauls für 7 Days to Die** (zum Beispiel War3zuk AIO) brauchen meist eine neue Welt. Installiere
-  immer nur einen Overhaul und schalte andere große Mods vorher aus. Liegt im Paket noch ein eigener
-  Installer (`.bat`), starte ihn nicht zusätzlich: Er kann den ganzen `Mods`-Ordner löschen.
+- **Overhauls für 7 Days to Die** (zum Beispiel War3zuk AIO oder The Wasteland) brauchen meist eine
+  neue Welt, und zwei zusammen laufen nicht. Installierst du ein neues, entfernt Any Install das alte
+  von selbst, mit allen Mods, die es mitgebracht hat. Deine Spielstände und die Mods, die du einzeln
+  installiert hast, bleiben. Vorher steht in der Liste, was wegkommt, und „Rückgängig“ holt alles zurück.
+  Lag das alte schon ohne Any Install im `Mods`-Ordner, gehen alle Mods weg, die dort von Hand
+  hineingekommen sind. Liegt im Paket noch ein eigener Installer (`.bat`), starte ihn nicht zusätzlich:
+  Er kann den ganzen `Mods`-Ordner löschen.
 - **7 Days to Die:** Mods mit eigenem Code laufen nur ohne EAC (Easy Anti-Cheat). Fragt Steam beim
   Starten, wähle den Eintrag mit „without EAC“ (ohne EAC). Fragt Steam nicht: in der Steam-Bibliothek
   Rechtsklick auf das Spiel → *Eigenschaften → Allgemein* und dort in der Auswahlliste den Eintrag

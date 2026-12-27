@@ -103,6 +103,12 @@ type Entry struct {
 	// different when the change is undone, the player changed something
 	// there, and it goes to the bin instead of being deleted.
 	State string `json:"state,omitempty"`
+	// Removed: Dst was only taken away, nothing came in its place at that
+	// moment. Size is how big it was.
+	Removed bool  `json:"removed,omitempty"`
+	Size    int64 `json:"size,omitempty"`
+	// From is the download it came from. Old versions did not note it.
+	From string `json:"from,omitempty"`
 }
 
 // Record describes a transaction that can be undone.
@@ -111,12 +117,14 @@ type Record struct {
 	// Seq is a running number that orders the changes, also when the clock
 	// is set back or two happen in the same second. Records of old versions
 	// have none and count as older.
-	Seq     int       `json:"seq,omitempty"`
-	Game    string    `json:"game"`
-	Action  string    `json:"action"` // "install", "remove" or "repair"
-	Time    time.Time `json:"time"`
-	Mods    []string  `json:"mods"`
-	Entries []Entry   `json:"entries"`
+	Seq    int       `json:"seq,omitempty"`
+	Game   string    `json:"game"`
+	Action string    `json:"action"` // "install", "remove" or "repair"
+	Time   time.Time `json:"time"`
+	Mods   []string  `json:"mods"`
+	// Old names the overhaul this change has removed with all its mods.
+	Old     string  `json:"old,omitempty"`
+	Entries []Entry `json:"entries"`
 	// Unfinished: the program was ended in the middle of the change, or a
 	// failed change could not be taken back completely. Undoing it (or
 	// Recover) finishes that.
@@ -174,6 +182,7 @@ type Tx struct {
 	counter int
 	journal *os.File
 	wait    patience
+	from    string // see Entry.From
 	done    bool
 }
 
@@ -209,7 +218,9 @@ func (tx *Tx) next(base string) string {
 }
 
 // backup moves p into the record folder and records it.
-func (tx *Tx) backup(p string) error {
+func (tx *Tx) backup(p string) error { return tx.backupAs(p, Entry{}) }
+
+func (tx *Tx) backupAs(p string, e Entry) error {
 	if err := tx.m.check(p); err != nil {
 		return err
 	}
@@ -219,7 +230,8 @@ func (tx *Tx) backup(p string) error {
 		return err
 	}
 	// If moving fails, dst does not exist and undo skips the entry.
-	if err := tx.add(Entry{Dst: p, Backup: filepath.ToSlash(rel)}); err != nil {
+	e.Dst, e.Backup = p, filepath.ToSlash(rel)
+	if err := tx.add(e); err != nil {
 		return err
 	}
 	// After a power cut the journal must know where the old file is. A
@@ -342,7 +354,7 @@ func (tx *Tx) apply(src archive.Source, op Op) error {
 		if _, err := os.Lstat(op.Dst); err != nil {
 			return nil
 		}
-		return tx.backup(op.Dst)
+		return tx.backupAs(op.Dst, Entry{Removed: true, Size: SizeOf(op.Dst)})
 
 	case ReplaceDir:
 		st, err := tx.stage()
@@ -492,6 +504,13 @@ func (tx *Tx) WriteFile(dst string, data []byte) error {
 	}
 	return tx.place(staged, dst)
 }
+
+// Replaces notes which overhaul the transaction removes with all its mods,
+// see Record.Old.
+func (tx *Tx) Replaces(name string) { tx.rec.Old = name }
+
+// From notes which download the next changes come from, see Entry.From.
+func (tx *Tx) From(download string) { tx.from = download }
 
 // Commit finishes the transaction and keeps its backup for undo. If that
 // fails, for example because the drive is full, everything is rolled back

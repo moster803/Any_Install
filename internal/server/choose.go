@@ -129,16 +129,103 @@ func newest(list []candidate) int {
 	return best
 }
 
+// newerSource reports whether a download is more likely what the user wants
+// now than another one: dropped into the window, or downloaded later.
+func newerSource(a, b source) bool {
+	if a.imported != b.imported {
+		return a.imported
+	}
+	return a.info.ModTime().After(b.info.ModTime())
+}
+
+// tickOverhaul leaves only one download with an overhaul ticked: of the
+// same overhaul the newest version, of different ones the latest download.
+// It returns the position of that download if the overhaul is new, or -1.
+func tickOverhaul(items []itemView) int {
+	type overhaul struct {
+		item int
+		mod  *modView
+	}
+	var all []overhaul
+	byID := map[string][]overhaul{}
+	for i := range items {
+		for j := range items[i].Mods {
+			if m := &items[i].Mods[j]; m.Overhaul {
+				all = append(all, overhaul{i, m})
+				if m.Checked {
+					id := strings.ToLower(m.ModID)
+					byID[id] = append(byID[id], overhaul{i, m})
+				}
+			}
+		}
+	}
+	best := overhaul{item: -1}
+	for _, o := range all {
+		same := byID[strings.ToLower(o.mod.ModID)]
+		if len(same) == 0 {
+			continue
+		}
+		var cands []candidate
+		for _, x := range same {
+			cands = append(cands, candidate{x.mod.Version, items[x.item].src})
+		}
+		x := same[newest(cands)]
+		if best.item < 0 || newerSource(items[x.item].src, items[best.item].src) {
+			best = x
+		}
+	}
+	if best.item < 0 {
+		return -1
+	}
+	for _, o := range all {
+		if o.item == best.item {
+			continue
+		}
+		if o.mod.Checked {
+			n := games.Note{Code: "one_overhaul", Level: "info", Params: map[string]string{"file": items[best.item].File}}
+			if strings.EqualFold(o.mod.ModID, best.mod.ModID) && olderThan(o.mod.Version, best.mod.Version) {
+				n = games.Note{Code: "newer_download", Level: "info", Params: map[string]string{"version": best.mod.Version}}
+			}
+			o.mod.Notes = append(o.mod.Notes, n)
+		}
+		for j := range items[o.item].Mods {
+			items[o.item].Mods[j].Checked = false
+		}
+	}
+	if best.mod.Status != games.StatusNew {
+		return -1
+	}
+	return best.item
+}
+
 // tickNewest leaves only the newest mod of every group ticked. When the
-// newest one is installed already, the others stay unticked too.
+// newest one is installed already, the others stay unticked too. A new
+// overhaul keeps all the mods it brings, whatever their version is.
 func tickNewest(items []itemView) {
 	groups := map[string][]*modView{}
 	src := map[*modView]source{}
+	pack := tickOverhaul(items)
+	brings := map[string]bool{}
+	if pack >= 0 {
+		for _, m := range items[pack].Mods {
+			brings[m.Group] = brings[m.Group] || m.Checked
+		}
+		for i := range items {
+			for j := range items[i].Mods {
+				if m := &items[i].Mods[j]; i != pack && brings[m.Group] {
+					m.Checked = false
+				}
+			}
+		}
+	}
 	// Of equally new variants the installed one wins, so the order counts.
 	for _, status := range []string{games.StatusInstalled, games.StatusUpdate, games.StatusNew} {
 		for i := range items {
 			for j := range items[i].Mods {
 				m := &items[i].Mods[j]
+				if brings[m.Group] {
+					continue
+				}
 				if m.Status == status && (m.Checked || status == games.StatusInstalled && !m.blocked) {
 					groups[m.Group] = append(groups[m.Group], m)
 					src[m] = items[i].src

@@ -267,6 +267,8 @@ type modView struct {
 	// the same Group only one can be ticked.
 	Variant string `json:"variant,omitempty"`
 	Group   string `json:"group,omitempty"`
+	// Overhaul: only one download with an overhaul can be ticked.
+	Overhaul bool `json:"overhaul,omitempty"`
 
 	print   string // see analysis.prints
 	blocked bool   // it would not work, see handleScan
@@ -377,6 +379,7 @@ func (s *Server) compare(g games.Game, loc games.Location, sources []source, res
 	s.recoverQuietly(g, loc)
 	inst := g.Installed(loc, m)
 	items, others = []itemView{}, []itemView{}
+	sd, _ := g.(*games.SevenDays)
 	for i, src := range sources {
 		v := itemView{
 			Path: src.path, File: filepath.Base(src.path), Size: src.info.Size(),
@@ -386,16 +389,33 @@ func (s *Server) compare(g games.Game, loc games.Location, sources []source, res
 		if src.info.IsDir() {
 			v.Size = 0
 		}
+		// A new overhaul takes out the old one, so its mods are compared
+		// with what is there after that.
+		have, stale := inst, false
+		var room games.Room
+		if sd != nil {
+			room = sd.MakeRoom(inst, m, results[i].found, results[i].found)
+			if room.On && len(room.Overhauls) > 0 {
+				room = games.Room{} // both are there: "two_overhauls" says it
+			}
+			have = games.Without(inst, room.Mods)
+			// Not without being asked when the download was there before:
+			// it is probably the one that was replaced.
+			stale = len(room.Overhauls) > 0 && !src.imported && !src.info.ModTime().After(room.Since)
+		}
 		for j, f := range results[i].found {
-			status, iv, notes := g.Status(loc, inst, f, m)
+			status, iv, notes := g.Status(loc, have, f, m)
 			if status == games.StatusHidden {
 				continue // not a mod for this game
 			}
 			notes = append(append([]games.Note{}, f.Notes...), notes...)
+			if f.Overhaul && len(room.Overhauls) > 0 {
+				notes = append([]games.Note{replacesNote(room)}, notes...)
+			}
 			// Mods that would not work (wrong Minecraft version, missing
 			// loader) are offered but not ticked, and neither are those the
 			// user has to think about first.
-			blocked, untick := false, f.Unsure
+			blocked, untick := false, f.Unsure || stale
 			for _, n := range notes {
 				blocked = blocked || n.Level == "error"
 				untick = untick || n.Untick
@@ -407,7 +427,7 @@ func (s *Server) compare(g games.Game, loc games.Location, sources []source, res
 				InstalledVersion: iv, Notes: notes, Selectable: fresh || again || status == games.StatusOlder,
 				Checked: fresh && !blocked && !untick, Reinstall: again,
 				Loader: f.Loader, MCVersion: f.MCVersion, MCLabel: games.DescribeMC(f.MCVersion), HasCode: f.HasCode, Also: f.Also,
-				Variant: f.Variant, Group: groupOf(f, src.path), print: results[i].prints[j], blocked: blocked,
+				Variant: f.Variant, Group: groupOf(f, src.path), Overhaul: f.Overhaul, print: results[i].prints[j], blocked: blocked,
 			})
 		}
 		if len(v.Mods) > 0 {
@@ -417,6 +437,22 @@ func (s *Server) compare(g games.Game, loc games.Location, sources []source, res
 		}
 	}
 	return items, others
+}
+
+// replacesNote tells before an install which overhaul it takes out. names
+// are all mods that go, one per line.
+func replacesNote(room games.Room) games.Note {
+	return games.Note{Code: "replaces_overhaul", Level: "warn", Params: map[string]string{
+		"mod": joinNames(room.Overhauls, ", "), "n": strconv.Itoa(len(room.Mods)), "names": joinNames(room.Mods, "\n"),
+	}}
+}
+
+func joinNames(list []games.Installed, sep string) string {
+	var names []string
+	for _, it := range list {
+		names = append(names, it.Name)
+	}
+	return strings.Join(names, sep)
 }
 
 func kindOf(src source) string {
@@ -460,8 +496,9 @@ type skippedMod struct {
 	Name    string `json:"name"`
 	Version string `json:"version,omitempty"`
 	Variant string `json:"variant,omitempty"`
-	// Reason is "older_version" when a newer one was requested as well, or
-	// "same_target" when another mod of the request goes to the same place.
+	// Reason is "older_version" when a newer one was requested as well,
+	// "same_target" when another mod of the request goes to the same place,
+	// or "one_overhaul" when it belongs to a second overhaul.
 	Reason string `json:"reason"`
 }
 
@@ -499,6 +536,31 @@ func onlyNewest(want []wantedMod) (keep []wantedMod, skipped []skippedMod) {
 			skipped = append(skipped, skip(x, "older_version"))
 		default:
 			skipped = append(skipped, skip(x, "same_target"))
+		}
+	}
+	return keep, skipped
+}
+
+// oneOverhaul keeps the mods of only one download with an overhaul. The
+// page never asks for two.
+func oneOverhaul(want []wantedMod) (keep []wantedMod, skipped []skippedMod) {
+	best := -1
+	for i, x := range want {
+		if x.f.Overhaul && (best < 0 || newerSource(x.src, want[best].src)) {
+			best = i
+		}
+	}
+	other := map[string]bool{}
+	for _, x := range want {
+		if x.f.Overhaul && x.src.path != want[best].src.path {
+			other[x.src.path] = true
+		}
+	}
+	for _, x := range want {
+		if other[x.src.path] {
+			skipped = append(skipped, skip(x, "one_overhaul"))
+		} else {
+			keep = append(keep, x)
 		}
 	}
 	return keep, skipped
@@ -546,25 +608,52 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		}
 		want = append(want, x)
 	}
+	want, others := oneOverhaul(want)
 	want, skipped := onlyNewest(want)
+	skipped = append(skipped, others...)
 
 	m := games.Manager(loc)
 	inst := g.Installed(loc, m)
+	var room games.Room
+	if sd, ok := g.(*games.SevenDays); ok {
+		if i := slices.IndexFunc(want, func(x wantedMod) bool { return x.f.Overhaul }); i >= 0 {
+			from := want[i].src.path
+			var found []games.Found
+			for _, x := range want {
+				if x.src.path == from {
+					found = append(found, x.f)
+				}
+			}
+			room = sd.MakeRoom(inst, m, read[from].found, found)
+		}
+	}
 	// Kept open for all mods of a pack: a solid 7z or rar would otherwise be
 	// unpacked from the beginning again for each of them. markImports moves
 	// downloads, and Windows does not move files that are open.
 	opened := sources{}
 	defer opened.close()
-	if err := s.prepare(g, loc, inst, m.Root, want, opened); err != nil {
+	if err := s.prepare(g, loc, inst, room.Mods, m.Root, want, opened); err != nil {
 		fail(w, http.StatusConflict, "no_space", err, "folder", err.dir,
 			"need", strconv.FormatInt(err.need, 10), "free", strconv.FormatInt(err.free, 10))
 		return
 	}
 	defer s.progress.set(0)
+	gone := "" // the overhaul that was taken out
 	tx, err := m.Begin(g.ID(), "install")
 	if err != nil {
 		fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", want[0].f.Name)
 		return
+	}
+	if len(room.Mods) > 0 {
+		if err := removeMods(tx, room.Mods); err != nil {
+			s.abort(w, tx, m, err, room.Mods[0].Name)
+			return
+		}
+		if len(room.Overhauls) > 0 {
+			gone = joinNames(room.Overhauls, ", ")
+			tx.Replaces(gone)
+		}
+		inst = g.Installed(loc, m)
 	}
 	var done []games.Found
 	var names []string
@@ -606,12 +695,33 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	}
 	opened.close()
 	s.markImports(g, loc, m, inst, want)
-	writeJSON(w, map[string]any{
+	resp := map[string]any{
 		"installed": results,
 		"skipped":   append([]skippedMod{}, skipped...),
 		"tips":      g.Tips(loc, done),
 		"canLaunch": g.CanLaunch(loc),
-	})
+	}
+	if gone != "" {
+		resp["replaced"] = map[string]any{"mod": gone, "n": len(room.Mods), "stay": room.Stay}
+	}
+	writeJSON(w, resp)
+}
+
+// removeMods moves installed mods into the backup as part of tx.
+func removeMods(tx *install.Tx, mods []games.Installed) error {
+	for _, it := range mods {
+		var plan install.Plan
+		for _, p := range it.Paths {
+			plan.Ops = append(plan.Ops, install.Op{Kind: install.Remove, Dst: p})
+		}
+		if err := tx.Apply(nil, plan); err != nil {
+			return err
+		}
+		if err := tx.SetVersion(it.ModID, ""); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // findMod looks up a mod the user ticked in its download. read remembers
@@ -659,6 +769,8 @@ func (s *Server) applyMod(tx *install.Tx, g games.Game, x wantedMod, plan instal
 	if err != nil {
 		return err
 	}
+	tx.From(filepath.Base(x.src.path))
+	defer tx.From("")
 	if err := tx.Apply(src, plan); err != nil {
 		return err
 	}
@@ -767,7 +879,29 @@ func (s *Server) handleInstalled(w http.ResponseWriter, r *http.Request) {
 		"canLaunch": g.CanLaunch(loc),
 	}
 	if h := m.History(); len(h) > 0 {
-		resp["last"] = map[string]any{"id": h[0].ID, "time": h[0].Time, "action": h[0].Action, "mods": h[0].Mods, "unfinished": h[0].Unfinished}
+		resp["last"] = map[string]any{"id": h[0].ID, "time": h[0].Time, "action": h[0].Action, "mods": h[0].Mods, "old": h[0].Old, "unfinished": h[0].Unfinished}
+		// An overhaul that was taken out still fills the drive.
+		for _, r := range h {
+			if n, bytes := r.Removed(); r.Old != "" && n > 0 && !r.Unfinished {
+				resp["kept"] = map[string]any{"id": r.ID, "mod": r.Old, "n": n, "size": bytes}
+				break
+			}
+		}
+	}
+	if sd, ok := g.(*games.SevenDays); ok {
+		// What the interface offers to remove together.
+		with := map[string][]string{}
+		for _, it := range items {
+			if !it.Overhaul {
+				continue
+			}
+			if all := sd.OverhaulMods(items, m, it); len(all) > 1 {
+				for _, x := range all {
+					with[it.ID] = append(with[it.ID], x.Name)
+				}
+			}
+		}
+		resp["overhauls"] = with
 	}
 	switch gg := g.(type) {
 	case *games.EldenRing:
@@ -783,6 +917,7 @@ type idRequest struct {
 	Game string `json:"game"`
 	ID   string `json:"id"`
 	On   bool   `json:"on"`
+	All  bool   `json:"all"` // an overhaul with everything it brought
 }
 
 func (s *Server) handleToggle(w http.ResponseWriter, r *http.Request) {
@@ -839,16 +974,40 @@ func (s *Server) handleRemove(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "failed", fmt.Errorf("mod %q not found", req.ID))
 		return
 	}
-	var plan install.Plan
-	for _, p := range it.Paths {
-		plan.Ops = append(plan.Ops, install.Op{Kind: install.Remove, Dst: p})
+	mods := []games.Installed{it}
+	sd, _ := g.(*games.SevenDays)
+	whole := req.All && it.Overhaul && sd != nil
+	if whole {
+		m := games.Manager(loc)
+		mods = sd.OverhaulMods(g.Installed(loc, m), m, it)
 	}
 	if !s.change(w, g, loc, "remove", it.Name, func(tx *install.Tx) error {
-		if err := tx.Apply(nil, plan); err != nil {
-			return err
+		if whole {
+			tx.Replaces(it.Name)
 		}
-		return tx.SetVersion(it.ModID, "")
+		return removeMods(tx, mods)
 	}) {
+		return
+	}
+	writeJSON(w, map[string]any{"ok": true})
+}
+
+// handlePurge deletes a removed overhaul from the backup for good.
+func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
+	var req idRequest
+	if err := decode(r, &req); err != nil || req.ID == "" {
+		fail(w, http.StatusBadRequest, "failed", err)
+		return
+	}
+	s.opMu.Lock()
+	defer s.opMu.Unlock()
+	_, loc, ok := s.gameFor(req.Game)
+	if !ok {
+		fail(w, http.StatusNotFound, "not_found", nil)
+		return
+	}
+	if err := games.Manager(loc).Purge(req.ID); err != nil {
+		fail(w, http.StatusInternalServerError, errorCode(err), err)
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})

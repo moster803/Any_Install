@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { crc32 } from "node:zlib";
 
 const require = createRequire(import.meta.url);
 const { chromium } = (() => { try { return require("playwright"); } catch { return require("playwright-core"); } })();
@@ -75,6 +76,34 @@ const answer = (pg, url, status, body) => pg.route(url, (r) => r.fulfill({ statu
 const count = (pg, url) => { let n = 0; pg.on("request", (r) => { if (r.url().includes(url)) n++; }); return () => n; };
 const mod = (key, more = {}) => ({ key, name: key, modId: key.toLowerCase(), kind: "mod", status: "new", selectable: true, checked: true, group: key.toLowerCase(), ...more });
 const item = (name, mods, more = {}) => ({ path: "/dl/" + name, file: name, kind: "zip", size: 1000, modified: "2026-12-01T10:00:00Z", mods, ...more });
+// Writes a download that is some minutes old.
+function zip(file, files, minutes = 0) {
+  const parts = [], list = [];
+  let at = 0, n = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const data = Buffer.from(text), path = Buffer.from(name);
+    const head = Buffer.alloc(26);
+    head.writeUInt16LE(20, 0); head.writeUInt16LE(0x800, 2); head.writeUInt32LE(crc32(data), 10);
+    head.writeUInt32LE(data.length, 14); head.writeUInt32LE(data.length, 18); head.writeUInt16LE(path.length, 22);
+    parts.push(Buffer.from("PK\x03\x04"), head, path, data);
+    const tail = Buffer.alloc(14);
+    tail.writeUInt32LE(at, 10);
+    list.push(Buffer.from("PK\x01\x02\x14\x00"), head, tail, path);
+    at += 30 + path.length + data.length; n++;
+  }
+  const dir = Buffer.concat(list), end = Buffer.alloc(18);
+  end.writeUInt16LE(n, 4); end.writeUInt16LE(n, 6); end.writeUInt32LE(dir.length, 8); end.writeUInt32LE(at, 12);
+  fs.writeFileSync(file, Buffer.concat([...parts, dir, Buffer.from("PK\x05\x06"), end]));
+  const time = Date.now() / 1000 - minutes * 60;
+  fs.utimesSync(file, time, time);
+}
+// The files of an overhaul for 7 Days to Die and the mods it brings.
+function overhaul(name, brings) {
+  const files = {};
+  for (const x of [name, ...brings]) files[`Mods/${x}/ModInfo.xml`] = `<?xml version="1.0"?><xml><Name value="${x.replace(/ /g, "")}"/><DisplayName value="${x}"/><Version value="1.0"/></xml>`;
+  for (const x of ["items", "blocks", "recipes", "loot", "progression", "entityclasses", "entitygroups", "buffs", "quests"]) files[`Mods/${name}/Config/${x}.xml`] = "<configs>" + " ".repeat(300 << 10) + "</configs>";
+  return files;
+}
 const rowOf = (name) => `#content .row:has(.rname:text("${name}"))`;
 
 // ---------- choosing mods ----------
@@ -140,6 +169,91 @@ check("installed mods can be installed again, but are not ticked", { game: "7dtd
   has(await text(pg, ".tab[data-tab=new]"), "0", "does not count as new");
   await pg.click(".row");
   has(await text(pg, ".btn-go"), "1 Mod installieren", "button");
+});
+
+// ---------- overhauls ----------
+
+check("a new overhaul replaces the old one", { game: "7dtd" }, async ({ pg, app }) => {
+  const dl = path.join(app.root, "Downloads");
+  const shot = (name) => shots && pg.screenshot({ path: path.join(shots, `overhaul-${name}.png`) });
+  const pack = (file) => `#content .row:has(.rmeta:text("${file}"))`;
+  const mine = async () => +(await text(pg, ".tab[data-tab=mine]")).match(/\d+/)[0];
+  zip(path.join(dl, "Alt.zip"), overhaul("Alte Welt", ["0-Kern", "0-Waffen"]), 60);
+  await pg.click("[data-action=refresh]");
+  await pg.waitForSelector(pack("Alt.zip"));
+  await pg.click("[data-action=install]");
+  await pg.waitForSelector(".done");
+  await pg.click("[data-action=back]");
+  await sleep(300);
+  const before = await mine();
+  zip(path.join(dl, "Neu.zip"), overhaul("Neue Welt", ["0-Kern"]), -1);
+  await pg.click("[data-action=refresh]");
+  await pg.waitForSelector(pack("Neu.zip"));
+  await sleep(300);
+  has(await text(pg, pack("Neu.zip")), "Dieses Overhaul ersetzt „Alte Welt“. Beide zusammen laufen nicht, deshalb entfernt Any Install dabei 3 alte Mods.", "hint");
+  await shot("vorher");
+  await pg.click("[data-action=show-names]");
+  same(await text(pg, ".dialog p"), "Alte Welt / 0-Kern / 0-Waffen", "names");
+  await shot("welche");
+  await pg.click("[data-action=dialog-ok]");
+  has(await text(pg, ".btn-go"), "2 Mods installieren", "button");
+  await pg.click("[data-action=install]");
+  await pg.waitForSelector(".done");
+  const done = await text(pg, ".done");
+  has(done, "„Alte Welt“ wurde entfernt, zusammen 3 alte Mods.", "result");
+  has(done, "Die Dateien von „Alte Welt“ (2,6 MB) liegen noch in der Sicherung", "backup");
+  has(done, "noch eingeschaltet", "other mods");
+  await shot("fertig");
+  await pg.click("[data-action=back]");
+  await tab(pg, "mine");
+  same((await pg.$$(`.mrow:has(.rname:text("Alte Welt"))`)).length, 0, "the old one is gone");
+  same(await mine(), before - 1, "mods");
+  has(await text(pg, "[data-action=undo]"), "(„Alte Welt“ kommt zurück)", "undo");
+  await shot("meine");
+  await pg.setViewportSize({ width: 480, height: 800 });
+  same(await pg.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "fits into a narrow window");
+  await shot("schmal");
+  await pg.setViewportSize({ width: 1280, height: 720 });
+
+  // Undo, the same once more, then free the space.
+  await pg.click("[data-action=undo]");
+  await pg.waitForSelector(`.mrow:has(.rname:text("Alte Welt"))`);
+  same(await mine(), before, "mods after undo");
+  await tab(pg, "new");
+  await pg.click("[data-action=install]");
+  await pg.waitForSelector(".done");
+  await pg.click("[data-action=purge]");
+  has(await text(pg, ".dialog"), "„Alte Welt“ lässt sich danach nicht mehr zurückholen", "question");
+  await pg.click("[data-action=dialog-go]");
+  await pg.waitForSelector('.toast:has-text("Gelöscht. 2,6 MB sind wieder frei.")');
+  same((await pg.$$("[data-action=purge]")).length, 0, "the button is gone");
+
+  // The whole overhaul can be removed.
+  await pg.click("[data-action=back]");
+  await tab(pg, "mine");
+  await pg.click(`.mrow:has(.rname:text("Neue Welt")) [data-action=remove]`);
+  has(await text(pg, ".confirm"), "„Neue Welt“ ist ein Overhaul und hat einen weiteren Mod mitgebracht", "question");
+  await shot("entfernen");
+  await pg.click("[data-action=confirm-remove][data-all]");
+  await sleep(500);
+  same(await mine(), before - 3, "mods at the end");
+});
+
+check("only one overhaul can be ticked", { game: "7dtd" }, async ({ pg }) => {
+  await answer(pg, /api\/scan/, 200, { items: [
+    item("B.zip", [mod("Welt B", { overhaul: true }), mod("Kern", { group: "kern" })]),
+    item("A.zip", [mod("Welt A", { overhaul: true, checked: false }), mod("Kern A", { name: "Kern", group: "kern", checked: false }), mod("Extra", { checked: false })]),
+    item("Klein.zip", [mod("Klein")]),
+  ] });
+  await pg.click("[data-action=refresh]");
+  await pg.waitForSelector('[data-action=toggle-pack][data-path="/dl/A.zip"]');
+  const packs = () => pg.$$eval("[data-action=toggle-pack]", (e) => e.map((x) => x.ariaChecked));
+  same(await packs(), ["true", "false"], "start");
+  has(await text(pg, ".btn-go"), "3 Mods installieren", "button");
+  await pg.click('[data-action=toggle-pack][data-path="/dl/A.zip"]');
+  same(await packs(), ["false", "true"], "after the click");
+  has(await text(pg, ".toast"), "Es kann nur ein Overhaul installiert sein. „B.zip“ ist jetzt abgewählt.", "message");
+  has(await text(pg, ".btn-go"), "4 Mods installieren", "button");
 });
 
 // ---------- adding files ----------

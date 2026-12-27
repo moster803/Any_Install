@@ -149,6 +149,7 @@ func (s *Server) handler(addr string) http.Handler {
 		"POST /api/install":        s.changing(s.remembered(s.handleInstall)),
 		"POST /api/toggle":         s.changing(s.handleToggle),
 		"POST /api/remove":         s.changing(s.handleRemove),
+		"POST /api/purge":          s.changing(s.handlePurge),
 		"POST /api/repair":         s.changing(s.handleRepair),
 		"POST /api/undo":           s.changing(s.handleUndo),
 		"POST /api/coop-password":  s.changing(s.handleCoopPassword),

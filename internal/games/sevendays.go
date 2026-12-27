@@ -391,7 +391,8 @@ func (g *SevenDays) Analyze(src archive.Source, entries []archive.Entry) []Found
 		if modID == "" {
 			modID = folder
 		}
-		f := Found{Key: root, Kind: "mod", Name: name, ModID: modID, Version: mi.Version, Folder: folder}
+		f := Found{Key: root, Kind: "mod", Name: name, ModID: modID, Version: mi.Version, Folder: folder,
+			Overhaul: packedOverhaul(entries, root)}
 		for _, e := range entries {
 			if !e.Dir && under(e.Name, root) && strings.EqualFold(path.Ext(e.Name), ".dll") {
 				f.HasCode = true
@@ -706,6 +707,7 @@ func (g *SevenDays) Installed(loc Location, _ *install.Manager) []Installed {
 				}
 				it.Version = info.Version
 				it.CanToggle = true
+				it.Overhaul = installedOverhaul(dir)
 				if n, bad := info.note(); bad {
 					it.Notes = append(it.Notes, n)
 				}
@@ -722,12 +724,26 @@ func (g *SevenDays) Installed(loc Location, _ *install.Manager) []Installed {
 			if strings.HasPrefix(strings.ToLower(e.Name()), "0_tfp_") {
 				it.Builtin = true
 				it.CanToggle = false
+				it.Overhaul = false
 				it.Notes = nil
 			}
 			out = append(out, it)
 		}
 	}
 	sort.SliceStable(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
+	// The game loads all of them, and then nothing fits together.
+	var on []int
+	for i, it := range out {
+		if it.Overhaul && it.Enabled {
+			on = append(on, i)
+		}
+	}
+	for n, i := range on {
+		if len(on) > 1 {
+			other := out[on[(n+1)%len(on)]]
+			out[i].Notes = append([]Note{note("warn", "two_overhauls", "mod", other.Name)}, out[i].Notes...)
+		}
+	}
 	return out
 }
 
