@@ -128,7 +128,7 @@
       code += loaders(n.params?.loader).includes("fabric") ? "" : "_manual";
       if (!p.mc) code += "_any";
     }
-    if (["replaces_overhaul", "overhaul_stay"].includes(code) && +p.n === 1) code += "_1";
+    if (["replaces_overhaul", "replaces_off", "overhaul_stay"].includes(code) && +p.n === 1) code += "_1";
     return t("note." + code, p);
   }
   // The notes of a mod. A note keeps the Minecraft version its mod asks
@@ -246,9 +246,10 @@
   function preselect() {
     const mods = listed().filter((x) => x.m.selectable);
     const ticked = [];
-    const tick = (x) => { if (!ticked.some((y) => y.k === x.k || sameGroup(x.m, y.m) || otherOverhaul(x, y))) ticked.push(x); };
-    mods.filter((x) => S.picked.has(x.k)).forEach(tick);
-    mods.filter((x) => x.m.checked && !S.unchecked.has(x.k)).forEach(tick);
+    // A single mod of another overhaul's download is fine when it was asked for.
+    const tick = (x, asked) => { if (!ticked.some((y) => y.k === x.k || sameGroup(x.m, y.m) || otherOverhaul(x, y) && !(asked && !x.m.overhaul))) ticked.push(x); };
+    mods.filter((x) => S.picked.has(x.k)).forEach((x) => tick(x, true));
+    mods.filter((x) => x.m.checked && !S.unchecked.has(x.k)).forEach((x) => tick(x, false));
     S.sel = new Set(ticked.map((x) => x.k));
   }
 
@@ -265,6 +266,12 @@
     S.sel[on ? "add" : "delete"](x.k);
     S.picked[on ? "add" : "delete"](x.k);
     S.unchecked[on ? "delete" : "add"](x.k);
+    // An overhaul that replaces another one does not work without its mods,
+    // and they must not get into the other one without it.
+    if (x.m.overhaul && (x.m.notes || []).some((n) => n.code.startsWith("replaces_overhaul"))) {
+      const rest = on ? packWanted(x.it) : listed().filter((y) => y.it === x.it);
+      rest.filter((y) => !y.m.overhaul && S.sel.has(y.k) !== on && !(on && y.m.status === "older")).forEach((y) => setTick(y, on));
+    }
   }
 
   // What the checkbox of a pack stands for: everything that is not
@@ -646,9 +653,10 @@
         const side = it.builtin
           ? `<span class="pill muted">${esc(t("builtin"))}</span>`
           : `${repair}<button class="iconbtn" data-action="remove" data-id="${esc(it.id)}" aria-label="${esc(t("remove"))}" title="${esc(t("remove"))}">${icon("trash")}</button>`;
-        const all = inst.overhauls?.[it.id] || []; // what came with an overhaul
+        const { names: all = [], guess } = inst.overhauls?.[it.id] || {}; // what came with an overhaul
+        const allQ = guess ? "remove_all_guess" : "remove_all_q";
         const confirm = S.confirm !== it.id ? "" : all.length
-          ? `<div class="confirm"><span>${esc(plural(all.length - 1, "remove_all_q_1", "remove_all_q_n", { mod: it.name }))}
+          ? `<div class="confirm"><span>${esc(plural(all.length - 1, allQ + "_1", allQ + "_n", { mod: it.name }))}
                <button class="link" data-action="show-names" data-names="${esc(all.join("\n"))}">${esc(t("which_mods"))}</button></span>
              <button class="btn btn-danger" data-action="confirm-remove" data-id="${esc(it.id)}" data-all="1">${esc(t("remove_all", { n: all.length }))}</button>
              <button class="btn" data-action="confirm-remove" data-id="${esc(it.id)}">${esc(t("remove_only"))}</button>
@@ -681,7 +689,7 @@
     // Cut off in the middle, for example because the PC was turned off.
     if (last.unfinished) return t("undo_what", { what: t("undo_unfinished", { mods }) });
     const what = t("undo_" + last.action, { mods });
-    return t("undo_what", { what: last.old && last.action === "install" ? t("undo_brings_back", { what, mod: last.old }) : what });
+    return t("undo_what", { what: last.old && last.action === "install" ? t("undo_brings_back", { mod: last.old }) : what });
   }
 
   function footMine() {
@@ -734,7 +742,7 @@
     }).join("");
     const tip = bannerHTML;
     const old = r.replaced;
-    const replaced = old ? `<div class="banner ok">${icon("trash")}<span>${esc(plural(old.n, "replaced_1", "replaced_n", { mod: old.mod }))}</span></div>` + keptBanner()
+    const replaced = old ? `<div class="banner ok">${icon("trash")}<span>${esc(plural(old.n, "replaced_1", "replaced_n", { mod: old.mod }))}</span></div>` + bannerHTML({ code: "new_world", level: "info", params: { mod: old.mod } })
       + (old.stay ? bannerHTML({ code: "overhaul_stay", level: "info", params: { n: old.stay } }) : "") : "";
     // Warnings come before the start button, general tips after it.
     const warnings = (r.tips || []).filter((n) => n.level === "warn").map(tip).join("");
@@ -790,7 +798,7 @@
 
   function dialogHTML(d) {
     const buttons = d.go
-      ? `<button class="btn-ghost" data-action="dialog-ok">${esc(t("cancel"))}</button><button class="btn-go" data-action="dialog-go">${esc(d.go.label)}</button>`
+      ? `<button class="btn-ghost" data-action="dialog-ok">${esc(t("cancel"))}</button><button class="${d.go.danger ? "btn btn-danger" : "btn-go"}" data-action="dialog-go">${esc(d.go.label)}</button>`
       : `${d.retry ? `<button class="btn" data-action="dialog-retry">${esc(t("retry"))}</button>` : ""}<button class="btn-go" data-action="dialog-ok">${esc(t("ok"))}</button>`;
     return `<h2 class="${d.title ? "info" : ""}">${icon(d.title ? "info" : "warn")}${esc(d.title || t("dialog_title"))}</h2><p>${esc(d.text)}</p>
       ${d.path ? `<p class="path">${esc(d.path)}</p>` : ""}
@@ -825,7 +833,8 @@
     const uncover = !cover && $app.inert;
     $app.inert = cover;
     draw($overlay, html);
-    if (html && !focusIn($overlay)) $overlay.querySelector("#folder-path, .dialog .btn-go")?.focus();
+    // Never on a button that deletes something: a key held down would press it.
+    if (html && !focusIn($overlay)) ($overlay.querySelector("#folder-path, .dialog .btn-go") || $overlay.querySelector("[data-action=dialog-ok]"))?.focus();
     if (uncover && covered && !focusIn($app)) focusAgain($app, covered);
   }
 
@@ -1150,9 +1159,9 @@
       if (k?.id !== el.dataset.id) return;
       const size = fmtSize(k.size, 1) || "0 MB";
       S.dialog = {
-        title: t("purge_title"), text: t("purge_q", { mod: k.mod }),
+        title: t("purge_title"), text: k.names.length > 1 ? t("purge_q_n", { mod: k.mod, names: k.names.join("\n") }) : t("purge_q", { mod: k.mod }),
         go: {
-          label: t("purge"),
+          label: t("purge"), danger: true, since: Date.now(),
           run: () => run(t("loading"), async () => {
             await api("POST", "/api/purge", { game: S.game, id: k.id });
             await loadInstalled();
@@ -1245,7 +1254,11 @@
     back() { S.view = "main"; S.tab = "new"; S.typed = {}; render(); rescan(true); },
     "dialog-ok"() { S.dialog = null; render(); },
     "dialog-retry"() { const r = S.dialog?.retry; S.dialog = null; render(); if (r) r(); },
-    "dialog-go"() { const go = S.dialog?.go; S.dialog = null; render(); if (go) go.run(); },
+    "dialog-go"() {
+      const go = S.dialog?.go;
+      if (go?.danger && Date.now() - go.since < 600) return; // the second half of a double click
+      S.dialog = null; render(); if (go) go.run();
+    },
   };
 
   function onAction(ev) {

@@ -201,14 +201,16 @@ check("a new overhaul replaces the old one", { game: "7dtd" }, async ({ pg, app 
   await pg.waitForSelector(".done");
   const done = await text(pg, ".done");
   has(done, "„Alte Welt“ wurde entfernt, zusammen 3 alte Mods.", "result");
-  has(done, "Die Dateien von „Alte Welt“ (2,6 MB) liegen noch in der Sicherung", "backup");
+  has(done, "Fang mit dem neuen Overhaul eine neue Welt an. Deine alte Welt passt nur zu „Alte Welt“.", "new world");
+  same((await pg.$$("[data-action=purge]")).length, 0, "nothing to delete on this page");
   has(done, "noch eingeschaltet", "other mods");
   await shot("fertig");
   await pg.click("[data-action=back]");
   await tab(pg, "mine");
   same((await pg.$$(`.mrow:has(.rname:text("Alte Welt"))`)).length, 0, "the old one is gone");
   same(await mine(), before - 1, "mods");
-  has(await text(pg, "[data-action=undo]"), "(„Alte Welt“ kommt zurück)", "undo");
+  has(await text(pg, "[data-action=undo]"), "Rückgängig: „Alte Welt“ zurückholen", "undo");
+  has(await text(pg, "#content"), "Die Dateien von „Alte Welt“ (2,6 MB) liegen noch in der Sicherung", "backup");
   await shot("meine");
   await pg.setViewportSize({ width: 480, height: 800 });
   same(await pg.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "fits into a narrow window");
@@ -222,15 +224,25 @@ check("a new overhaul replaces the old one", { game: "7dtd" }, async ({ pg, app 
   await tab(pg, "new");
   await pg.click("[data-action=install]");
   await pg.waitForSelector(".done");
-  await pg.click("[data-action=purge]");
-  has(await text(pg, ".dialog"), "„Alte Welt“ lässt sich danach nicht mehr zurückholen", "question");
+  await pg.click("[data-action=back]");
+  await tab(pg, "mine");
+  const purges = count(pg, "/api/purge");
+  await pg.focus("[data-action=purge]");
+  await pg.keyboard.down("Enter"); await pg.keyboard.down("Enter"); await pg.keyboard.up("Enter");
+  await pg.dblclick("[data-action=purge]");
+  await pg.waitForSelector(".dialog");
+  await pg.evaluate(() => document.querySelector("[data-action=dialog-go]").click()); // as if it was under the mouse
+  await sleep(300);
+  same(purges(), 0, "a double click or a key held down deletes nothing");
+  has(await text(pg, ".dialog"), "Diese Mods wurden zusammen mit „Alte Welt“ entfernt und lassen sich danach nicht mehr zurückholen.", "question");
+  has(await text(pg, ".dialog"), "0-Waffen", "names");
+  await shot("loeschen");
+  await sleep(700);
   await pg.click("[data-action=dialog-go]");
   await pg.waitForSelector('.toast:has-text("Gelöscht. 2,6 MB sind wieder frei.")');
   same((await pg.$$("[data-action=purge]")).length, 0, "the button is gone");
 
   // The whole overhaul can be removed.
-  await pg.click("[data-action=back]");
-  await tab(pg, "mine");
   await pg.click(`.mrow:has(.rname:text("Neue Welt")) [data-action=remove]`);
   has(await text(pg, ".confirm"), "„Neue Welt“ ist ein Overhaul und hat einen weiteren Mod mitgebracht", "question");
   await shot("entfernen");
@@ -254,6 +266,35 @@ check("only one overhaul can be ticked", { game: "7dtd" }, async ({ pg }) => {
   same(await packs(), ["false", "true"], "after the click");
   has(await text(pg, ".toast"), "Es kann nur ein Overhaul installiert sein. „B.zip“ ist jetzt abgewählt.", "message");
   has(await text(pg, ".btn-go"), "4 Mods installieren", "button");
+  // A single mod from the other download is allowed, and stays ticked.
+  await pg.click('[data-action=toggle-open][data-path="/dl/B.zip"]');
+  await pg.click('.sublist .row:has(.rname:text("Kern"))');
+  const n = (await ticked(pg)).filter(Boolean).length;
+  await pg.click("[data-tab=mine]"); await tab(pg, "new");
+  same((await ticked(pg)).filter(Boolean).length, n, "ticks after a new search");
+});
+
+check("an overhaul that replaces another one goes with its mods or not at all", { game: "7dtd" }, async ({ pg }) => {
+  const notes = [{ code: "replaces_overhaul_guess", level: "warn", params: { mod: "Alt", n: "3", names: "Alt\nKern\nMeiner" } }];
+  await answer(pg, /api\/scan/, 200, { items: [item("Neu.zip", [mod("Neue Welt", { overhaul: true, notes }), mod("Kern"), mod("Waffen")])] });
+  await pg.click("[data-action=refresh]");
+  await pg.waitForSelector('[data-action=toggle-pack][data-path="/dl/Neu.zip"]');
+  has(await text(pg, "#content"), "Es können auch eigene von dir dabei sein, sieh dir die Liste an.", "hint");
+  await pg.click("[data-action=toggle-open]");
+  same(await ticked(pg), [1, 1, 1], "start");
+  await pg.click(`.sublist ${rowOf("Neue Welt").replace("#content ", "")}`);
+  same(await ticked(pg), [0, 0, 0], "without the overhaul");
+  await pg.click(`.sublist ${rowOf("Neue Welt").replace("#content ", "")}`);
+  same(await ticked(pg), [1, 1, 1], "with it");
+  await pg.click(`.sublist ${rowOf("Waffen").replace("#content ", "")}`);
+  same(await ticked(pg), [1, 1, 0], "one mod less");
+});
+
+check("the page says when it is a guess what belongs to an overhaul", { game: "7dtd" }, async ({ pg }) => {
+  await answer(pg, /api\/installed/, 200, { items: [{ id: "a", name: "Alt", kind: "mod", enabled: true, canToggle: true, overhaul: true, paths: [] }], overhauls: { a: { names: ["Alt", "Kern", "Meiner"], guess: true } }, location: {}, canLaunch: false });
+  await tab(pg, "mine");
+  await pg.click("[data-action=remove]");
+  has(await text(pg, ".confirm"), "Zu dem Overhaul „Alt“ gehören vermutlich 2 weitere Mods. Es können aber auch eigene von dir dabei sein", "question");
 });
 
 // ---------- adding files ----------

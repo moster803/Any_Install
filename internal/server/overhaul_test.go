@@ -131,6 +131,44 @@ func (w world) id(name string) string {
 	return ""
 }
 
+// together lists what the page offers to remove with an overhaul; "?" says
+// that it is a guess.
+func together(inst map[string]any, id string) string {
+	x, _ := inst["overhauls"].(map[string]any)[id].(map[string]any)
+	if x == nil {
+		return ""
+	}
+	var out []string
+	for _, n := range x["names"].([]any) {
+		out = append(out, n.(string))
+	}
+	if x["guess"].(bool) {
+		out = append(out, "?")
+	}
+	return strings.Join(out, " ")
+}
+
+// pack returns all mods of one download.
+func (w world) pack(file string) (out []listed) {
+	w.t.Helper()
+	for _, x := range w.scan() {
+		if x.File == file {
+			out = append(out, x)
+		}
+	}
+	return out
+}
+
+func (w world) backup() string { return filepath.Join(filepath.Dir(w.mods), "AnyInstall-Backup") }
+
+// unpack puts a download into the Mods folder by hand.
+func (w world) unpack(files map[string]string) {
+	w.t.Helper()
+	for name, content := range files {
+		putFile(w.t, filepath.Join(filepath.Dir(w.mods), filepath.FromSlash(name)), content)
+	}
+}
+
 func noteOf(x listed, code string) map[string]string {
 	for _, n := range x.Notes {
 		if n.Code == code {
@@ -194,7 +232,7 @@ func TestNewOverhaulReplacesTheOldOne(t *testing.T) {
 		t.Errorf("note of the old one: %v", n)
 	}
 	inst := w.installed()
-	if k, _ := inst["kept"].(map[string]any); k["mod"] != "Old" || k["n"] != 3.0 || k["size"].(float64) < 2<<20 {
+	if k, _ := inst["kept"].(map[string]any); k["mod"] != "Old" || len(k["names"].([]any)) != 3 || k["size"].(float64) < 2<<20 {
 		t.Errorf("kept: %v", inst["kept"])
 	}
 	w.post("undo", m{})
@@ -240,8 +278,8 @@ func TestPurge(t *testing.T) {
 	w.want("installed again", oldPack)
 	inst := w.installed()
 	id := w.id("Old")
-	if with := inst["overhauls"].(map[string]any)[id].([]any); len(with) != 3 {
-		t.Errorf("removed together: %v", with)
+	if got := together(inst, id); got != "Old 0-Guns 0-SCore" {
+		t.Errorf("removed together: %s", got)
 	}
 	w.post("remove", m{"id": id, "all": true})
 	w.want("removed", "")
@@ -257,25 +295,82 @@ func TestPurge(t *testing.T) {
 }
 
 // A small mod that was ticked together with the overhaul stays. In records
-// of old versions nobody can tell it apart, then it goes as well.
+// of old versions the download tells them apart, and when that is gone too,
+// the player is told that it is a guess.
 func TestModInstalledTogetherWithAnOverhaul(t *testing.T) {
-	for _, old := range []bool{false, true} {
+	for _, c := range []struct {
+		old, gone  bool
+		note, want string
+	}{
+		{false, false, "replaces_overhaul", "0-SCore:New Hud New"},
+		{false, true, "replaces_overhaul", "0-SCore:New Hud New"},
+		{true, false, "replaces_overhaul", "0-SCore:New Hud New"},
+		{true, true, "replaces_overhaul_guess", "0-SCore:New New"},
+	} {
 		w := overhaulWorld(t)
 		w.zip("Old.zip", 50*time.Hour, overhaul("Old", "3.5", "0-SCore 2.0", "0-Guns"))
 		w.zip("Hud.zip", 40*time.Hour, map[string]string{"Hud/ModInfo.xml": info7d("Hud", "1.0")})
 		w.install(ticked(w.scan())...)
 		w.want("the old overhaul and the small mod", "0-Guns:Old 0-SCore:Old Hud Old")
-		want := "0-SCore:New Hud New"
-		if old {
-			forgetDownloads(t, filepath.Join(filepath.Dir(w.mods), "AnyInstall-Backup"))
+		if c.old {
+			forgetDownloads(t, w.backup())
+		}
+		if c.gone {
+			if err := os.Remove(filepath.Join(w.dl, "Old.zip")); err != nil {
+				t.Fatal(err)
+			}
+		}
+		w.zip("New.zip", -time.Minute, overhaul("New", "1.0", "0-SCore 1.0"))
+		if x := find(t, w.scan(), "New.zip", "New"); noteOf(x, c.note) == nil {
+			t.Errorf("%+v: %v", c, x.Notes)
+		}
+		w.install(ticked(w.scan())...)
+		w.want("the new overhaul", c.want)
+		if k := w.installed()["kept"].(map[string]any); len(k["names"].([]any)) != 3 && !c.gone {
+			t.Errorf("%+v: %v", c, k)
+		}
+		w.post("undo", m{})
+		w.want("undone", "0-Guns:Old 0-SCore:Old Hud Old")
+	}
+}
+
+// Unpacked by hand and then updated with Any Install: the history only
+// knows the update, but all of it goes.
+func TestOverhaulUnpackedAndUpdated(t *testing.T) {
+	for _, gone := range []bool{false, true} {
+		w := overhaulWorld(t)
+		w.unpack(overhaul("Old", "3.4", "0-SCore 2.0", "0-Guns", "0-Music"))
+		w.unpack(map[string]string{"Mods/Mine/ModInfo.xml": info7d("Mine", "1.0")})
+		w.zip("Old.zip", 3*time.Hour, overhaul("Old", "3.5", "0-SCore 2.0", "0-Guns", "0-Music"))
+		if got := w.tickedNames(); got != "Old.zip/Old" {
+			t.Errorf("ticked: %s", got)
+		}
+		w.install(ticked(w.scan())...)
+		want := "0-SCore:New Mine New"
+		if gone {
 			want = "0-SCore:New New"
+			if err := os.Remove(filepath.Join(w.dl, "Old.zip")); err != nil {
+				t.Fatal(err)
+			}
 		}
 		w.zip("New.zip", -time.Minute, overhaul("New", "1.0", "0-SCore 1.0"))
 		w.install(ticked(w.scan())...)
 		w.want("the new overhaul", want)
 		w.post("undo", m{})
-		w.want("undone", "0-Guns:Old 0-SCore:Old Hud Old")
+		w.want("undone", "0-Guns:Old 0-Music:Old 0-SCore:Old Mine Old")
 	}
+}
+
+// The mods of an overhaul can be installed one after the other.
+func TestOverhaulInSteps(t *testing.T) {
+	w := overhaulWorld(t)
+	w.zip("Old.zip", 3*time.Hour, overhaul("Old", "3.5", "0-SCore 2.0", "0-Guns"))
+	w.install(find(t, w.scan(), "Old.zip", "Old"))
+	w.install(find(t, w.scan(), "Old.zip", "0-SCore"), find(t, w.scan(), "Old.zip", "0-Guns"))
+	w.want("in two steps", oldPack)
+	w.zip("New.zip", -time.Minute, overhaul("New", "1.0", "0-SCore 1.0"))
+	w.install(ticked(w.scan())...)
+	w.want("the new overhaul", "0-SCore:New New")
 }
 
 // forgetDownloads turns the records into those of version 0.3.0.
@@ -306,9 +401,7 @@ func TestOverhaulUnpackedByHand(t *testing.T) {
 	w := overhaulWorld(t)
 	w.zip("Hud.zip", 40*time.Hour, map[string]string{"Hud/ModInfo.xml": info7d("Hud", "1.0")})
 	w.install(ticked(w.scan())...)
-	for name, content := range overhaul("Old", "3.5", "0-SCore 2.0", "0-Guns") {
-		putFile(t, filepath.Join(filepath.Dir(w.mods), filepath.FromSlash(name)), content)
-	}
+	w.unpack(overhaul("Old", "3.5", "0-SCore 2.0", "0-Guns"))
 	w.zip("New.zip", -time.Minute, overhaul("New", "1.0", "0-SCore 1.0"))
 	w.install(ticked(w.scan())...)
 	w.want("installed", "0-SCore:New Hud New")
@@ -361,8 +454,8 @@ func TestOverhaulUpdate(t *testing.T) {
 	}
 	w.want("updated", "0-Guns:Old 0-SCore:Old Old")
 	// Both installs belong to the overhaul.
-	if with := w.installed()["overhauls"].(map[string]any)[w.id("Old")].([]any); len(with) != 3 {
-		t.Errorf("removed together: %v", with)
+	if got := together(w.installed(), w.id("Old")); got != "Old 0-Guns 0-SCore" {
+		t.Errorf("removed together: %s", got)
 	}
 }
 
@@ -380,6 +473,9 @@ func TestOverhaulSwitchedOff(t *testing.T) {
 	x := find(t, w.scan(), "New.zip", "New")
 	if noteOf(x, "replaces_overhaul") != nil || !x.Checked {
 		t.Errorf("%+v", x)
+	}
+	if n := noteOf(x, "replaces_off"); n["n"] != "1" || n["mod"] != "0-SCore" {
+		t.Errorf("notes: %v", x.Notes)
 	}
 	w.install(ticked(w.scan())...)
 	w.want("installed", "-0-Guns:Old -Old 0-SCore:New New")
@@ -422,15 +518,91 @@ func TestTwoOverhaulsAtOnce(t *testing.T) {
 	w.post("remove", m{"id": w.id("Old"), "all": true})
 	w.want("the old one removed", "0-SCore:New New")
 	w.post("undo", m{})
-	// Installing the new one again also takes the old one out.
-	var again []listed
-	for _, x := range w.scan() {
-		if x.File == "New.zip" {
-			again = append(again, x)
+	// Installing or updating one of them says nothing about the other: only
+	// the player knows which one has to go.
+	w.install(w.pack("New.zip")...)
+	w.want("the new one installed again", "0-Guns:Old 0-SCore:New New Old")
+}
+
+// Version 0.3.0 installed whatever was ticked, also two overhauls in one
+// click. Removing one must not take anything the other one needs, and an
+// update of one leaves the other alone.
+func TestTwoOverhaulsFromVersion030(t *testing.T) {
+	for _, atOnce := range []bool{false, true} {
+		w := overhaulWorld(t)
+		both := []map[string]string{overhaul("Old", "3.5", "0-Guns", "0-Lib"), overhaul("New", "1.0", "0-Quests", "0-Lib")}
+		for i, name := range []string{"Old.zip", "New.zip"} {
+			files := map[string]string{}
+			for p, content := range both[i] {
+				if !strings.HasSuffix(p, "/items.xml") { // no overhauls yet
+					files[p] = content
+				}
+			}
+			w.zip(name, time.Duration(5-i)*time.Hour, files)
+			if i == 0 && !atOnce {
+				w.install(ticked(w.scan())...)
+			}
+		}
+		w.install(ticked(w.scan())...)
+		w.want("both", "0-Guns:Old 0-Lib:"+map[bool]string{false: "Old", true: "New"}[atOnce]+" 0-Quests:New New Old")
+		forgetDownloads(t, w.backup())
+		w.zip("Old.zip", 5*time.Hour, both[0])
+		w.zip("New.zip", 4*time.Hour, both[1])
+		for _, id := range []string{"Old", "New"} {
+			putFile(t, filepath.Join(w.mods, id, "Config", "items.xml"), strings.Repeat(" ", 300<<10))
+		}
+		if got := together(w.installed(), w.id("Old")); got != "Old 0-Guns" {
+			t.Errorf("at once %v: removed with the old one: %s", atOnce, got)
+		}
+		w.zip("New 1.1.zip", -time.Minute, overhaul("New", "1.1", "0-Quests", "0-Lib"))
+		x := find(t, w.scan(), "New 1.1.zip", "New")
+		if x.Status != "update" || !x.Checked {
+			t.Errorf("at once %v: %+v", atOnce, x)
+		}
+		w.install(ticked(w.scan())...)
+		w.post("remove", m{"id": w.id("Old"), "all": true})
+		if got := w.there(); !strings.Contains(got, "0-Lib") || !strings.Contains(got, "0-Quests") || strings.Contains(got, "Guns") {
+			t.Errorf("at once %v: %s", atOnce, got)
 		}
 	}
-	w.install(again...)
-	w.want("the new one installed again", "0-SCore:New New")
+}
+
+// The player goes back to the old overhaul with the switches. The other one
+// is offered, but only on request, or it would throw out the one in use.
+func TestOverhaulSwitchedBack(t *testing.T) {
+	w := overhaulWorld(t)
+	w.zip("Old.zip", 5*time.Hour, overhaul("Old", "3.5", "0-Guns"))
+	w.install(ticked(w.scan())...)
+	w.zip("New.zip", -time.Minute, overhaul("New", "1.0", "0-Quests"))
+	w.post("toggle", m{"id": w.id("Old"), "on": false})
+	w.install(ticked(w.scan())...)
+	for _, name := range []string{"New", "0-Quests"} {
+		w.post("toggle", m{"id": w.id(name), "on": false})
+	}
+	w.post("toggle", m{"id": w.id("Old"), "on": true})
+	w.want("switched back", "-0-Quests:New -New 0-Guns:Old Old")
+	w.zip("Hud.zip", -time.Minute, map[string]string{"Hud/ModInfo.xml": info7d("Hud", "1.0")})
+	if got := w.tickedNames(); got != "Hud.zip/Hud" {
+		t.Errorf("ticked: %s", got)
+	}
+	if n := noteOf(find(t, w.scan(), "New.zip", "New"), "replaces_overhaul"); n["n"] != "2" || n["names"] != "Old\n0-Guns" {
+		t.Errorf("note: %v", n)
+	}
+	w.install(w.pack("New.zip")...)
+	w.want("on request", "0-Quests:New New")
+}
+
+// A mod that is there twice, once switched off: the new one is on.
+func TestOverhaulAndASwitchedOffCopy(t *testing.T) {
+	w := overhaulWorld(t)
+	w.zip("SCore.zip", 9*time.Hour, map[string]string{"SCore/ModInfo.xml": info7d("0-SCore", "1.0")})
+	w.install(ticked(w.scan())...)
+	w.post("toggle", m{"id": w.id("0-SCore"), "on": false})
+	w.unpack(overhaul("Old", "3.5", "0-SCore 2.0"))
+	w.want("before", "-SCore 0-SCore:Old Old")
+	w.zip("New.zip", -time.Minute, overhaul("New", "1.0", "0-SCore 1.0"))
+	w.install(w.pack("New.zip")...)
+	w.want("after", "0-SCore:New New")
 }
 
 // If the new overhaul cannot be unpacked, the old one is back afterwards.
@@ -484,23 +656,25 @@ func TestOverhaulsWithTheSameMod(t *testing.T) {
 	if got := w.tickedNames(); got != "New (1).zip/0-Lib New (1).zip/New" {
 		t.Errorf("ticked: %s", got)
 	}
-	var old []listed
-	for _, x := range w.scan() {
-		if x.File == "Old.zip" {
-			old = append(old, x)
-		}
-	}
-	w.install(old...)
+	w.install(w.pack("Old.zip")...)
 	w.want("the older download", "0-Guns:Old 0-Lib Old")
 	if got := w.tickedNames(); got != "" {
 		t.Errorf("ticked after the install: %s", got)
 	}
-	var neu []listed
-	for _, x := range w.scan() {
-		if x.File == "New (1).zip" {
-			neu = append(neu, x)
-		}
-	}
-	w.install(neu...)
+	w.install(w.pack("New (1).zip")...)
 	w.want("then the newer one", "0-Lib New")
+}
+
+// "Mods.zip" is a common name. Two of them in different folders are not the
+// same download.
+func TestDownloadsWithTheSameName(t *testing.T) {
+	w := overhaulWorld(t)
+	w.zip("Mods.zip", 5*time.Hour, overhaul("Old", "3.5", "0-Guns"))
+	w.install(ticked(w.scan())...)
+	w.zip("Mods.zip", 4*time.Hour, map[string]string{"Hud/ModInfo.xml": info7d("Hud", "1.0")})
+	w.install(ticked(w.scan())...)
+	w.want("both", "0-Guns:Old Hud Old")
+	if got := together(w.installed(), w.id("Old")); got != "Old 0-Guns" {
+		t.Errorf("removed together: %s", got)
+	}
 }

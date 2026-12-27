@@ -181,10 +181,11 @@ im Ordner `AnyInstall-Daten` neben der Programmdatei.
   nur zu der Spielversion, die im Paket steckt. Any Install weist darauf hin.
 - **Overhauls für 7 Days to Die** (zum Beispiel War3zuk AIO oder The Wasteland) brauchen meist eine
   neue Welt, und zwei zusammen laufen nicht. Installierst du ein neues, entfernt Any Install das alte
-  von selbst, mit allen Mods, die es mitgebracht hat. Deine Spielstände und die Mods, die du einzeln
-  installiert hast, bleiben. Vorher steht in der Liste, was wegkommt, und „Rückgängig“ holt alles zurück.
-  Lag das alte schon ohne Any Install im `Mods`-Ordner, gehen alle Mods weg, die dort von Hand
-  hineingekommen sind. Liegt im Paket noch ein eigener Installer (`.bat`), starte ihn nicht zusätzlich:
+  von selbst, mit allen Mods, die es mitgebracht hat. Deine Spielstände und deine übrigen Mods bleiben.
+  Vorher steht in der Liste, was wegkommt, und „Rückgängig“ holt alles zurück. Was zum alten Overhaul
+  gehört, erkennt Any Install an dessen Download. Hast du das alte mit Any Install 0.3.0, von Hand oder
+  vor mehr als zehn Änderungen installiert und liegt der Download nicht mehr da, können auch eigene
+  Mods dabei sein. Dann steht das dabei, und du siehst mit einem Klick die ganze Liste. Liegt im Paket noch ein eigener Installer (`.bat`), starte ihn nicht zusätzlich:
   Er kann den ganzen `Mods`-Ordner löschen.
 - **7 Days to Die:** Mods mit eigenem Code laufen nur ohne EAC (Easy Anti-Cheat). Fragt Steam beim
   Starten, wähle den Eintrag mit „without EAC“ (ohne EAC). Fragt Steam nicht: in der Steam-Bibliothek

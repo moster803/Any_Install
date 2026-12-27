@@ -23,16 +23,16 @@ func SizeOf(p string) int64 {
 	return n
 }
 
-// Removed returns how many mods a change has removed and how much room they
-// take up in the backup.
-func (r Record) Removed() (mods int, bytes int64) {
+// Removed returns the names of the mod folders a change has removed and how
+// much room they take up in the backup.
+func (r Record) Removed() (folders []string, bytes int64) {
 	for _, e := range r.Entries {
 		if e.Removed {
-			mods++
+			folders = append(folders, filepath.Base(e.Dst))
 			bytes += e.Size
 		}
 	}
-	return mods, bytes
+	return folders, bytes
 }
 
 // Purge deletes what a finished change has removed, to make room on the
@@ -65,25 +65,44 @@ func (m *Manager) Purge(id string) error {
 		m.passMoves(id, m.readMoves(id))
 		return m.discard(id)
 	}
-	// The record first: undo takes a backup that is missing for one that is
-	// back in its place already.
-	r.Entries, r.Old = keep, ""
-	b, err := json.MarshalIndent(r, "", "  ")
-	if err != nil {
-		return err
+	write := func(r Record) error {
+		b, err := json.MarshalIndent(r, "", "  ")
+		if err != nil {
+			return err
+		}
+		return writeFileAtomic(p, b)
 	}
-	if err := writeFileAtomic(p, b); err != nil {
-		return err
-	}
-	// Moved away first, so that Recover deletes what is in use now.
 	bin := m.staging(id) + ".old"
 	os.RemoveAll(bin)
-	_ = os.MkdirAll(bin, 0o755)
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		return err
+	}
+	// The record first: undo takes a backup that is missing for one that is
+	// back in its place already.
+	some := r
+	some.Entries, some.Old = keep, ""
+	if err := write(some); err != nil {
+		return err
+	}
+	// Moved away before anything is deleted. Windows does not move a folder
+	// with an open file in it: then all of them go back.
 	w := newPatience()
+	var moved [][2]string
 	for i, rel := range old {
-		if rel = filepath.FromSlash(rel); filepath.IsLocal(rel) {
-			_ = w.rename(filepath.Join(m.dir(id), rel), filepath.Join(bin, fmt.Sprint(i)))
+		if rel = filepath.FromSlash(rel); !filepath.IsLocal(rel) {
+			continue
 		}
+		from, to := filepath.Join(m.dir(id), rel), filepath.Join(bin, fmt.Sprint(i))
+		if err := w.rename(from, to); err != nil && !os.IsNotExist(err) {
+			for _, x := range moved {
+				_ = w.rename(x[1], x[0])
+			}
+			if back := write(r); back != nil {
+				return back
+			}
+			return err
+		}
+		moved = append(moved, [2]string{from, to})
 	}
 	os.RemoveAll(bin)
 	return nil

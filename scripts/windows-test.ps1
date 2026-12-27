@@ -314,6 +314,11 @@ $r = Api POST "/api/undo" @{ game = "7dtd" }
 Same "undo brings all of it back" $before (Snapshot @($home7d, $game7d))
 $null = Install "7dtd" "NeueWelt.zip"
 $kept = (Api GET "/api/installed?game=7dtd").kept
+$h = [IO.File]::Open((Get-ChildItem (Split-Path $mods7d) -Recurse -Force -Filter quests.xml | Where-Object { $_.FullName -match "AnyInstall-Backup" } | Select-Object -First 1).FullName, "Open", "Read", "None")
+$r = Api POST "/api/purge" @{ game = "7dtd"; id = $kept.id }
+$h.Close()
+$again = (Api GET "/api/installed?game=7dtd").kept
+Check "its backup stays while a file in it is open" ($r.error -eq "in_use" -and @($again.names).Count -eq 3 -and $again.size -eq $kept.size) "$($r | ConvertTo-Json -Compress) $($again | ConvertTo-Json -Compress)"
 $r = Api POST "/api/purge" @{ game = "7dtd"; id = $kept.id }
 $left = @(Get-ChildItem (Split-Path $mods7d) -Recurse -Force -Filter quests.xml | Where-Object { $_.FullName -match "AlteWelt|AnyInstall-Backup" })
 Check "its backup can be deleted" ($r.http -eq 200 -and $kept.mod -eq "AlteWelt" -and $left.Count -eq 0) "$($r | ConvertTo-Json -Compress) $($left.FullName)"

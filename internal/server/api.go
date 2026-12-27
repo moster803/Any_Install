@@ -380,6 +380,7 @@ func (s *Server) compare(g games.Game, loc games.Location, sources []source, res
 	inst := g.Installed(loc, m)
 	items, others = []itemView{}, []itemView{}
 	sd, _ := g.(*games.SevenDays)
+	packs := packsOf(results)
 	for i, src := range sources {
 		v := itemView{
 			Path: src.path, File: filepath.Base(src.path), Size: src.info.Size(),
@@ -394,14 +395,12 @@ func (s *Server) compare(g games.Game, loc games.Location, sources []source, res
 		have, stale := inst, false
 		var room games.Room
 		if sd != nil {
-			room = sd.MakeRoom(inst, m, results[i].found, results[i].found)
-			if room.On && len(room.Overhauls) > 0 {
-				room = games.Room{} // both are there: "two_overhauls" says it
-			}
-			have = games.Without(inst, room.Mods)
-			// Not without being asked when the download was there before:
-			// it is probably the one that was replaced.
-			stale = len(room.Overhauls) > 0 && !src.imported && !src.info.ModTime().After(room.Since)
+			room = sd.MakeRoom(inst, m, results[i].found, results[i].found, packs)
+			have = games.Without(inst, room.Gone())
+			// Not without being asked when the player has switched it off, or
+			// when the download was there before: it is probably the one that
+			// was replaced.
+			stale = len(room.Overhauls) > 0 && !src.imported && (room.Before || !src.info.ModTime().After(room.Since))
 		}
 		for j, f := range results[i].found {
 			status, iv, notes := g.Status(loc, have, f, m)
@@ -411,6 +410,11 @@ func (s *Server) compare(g games.Game, loc games.Location, sources []source, res
 			notes = append(append([]games.Note{}, f.Notes...), notes...)
 			if f.Overhaul && len(room.Overhauls) > 0 {
 				notes = append([]games.Note{replacesNote(room)}, notes...)
+			}
+			if f.Overhaul && len(room.Off) > 0 {
+				notes = append(notes, games.Note{Code: "replaces_off", Level: "info", Params: map[string]string{
+					"mod": joinNames(room.Off, ", "), "n": strconv.Itoa(len(room.Off)), "names": joinNames(room.Off, "\n"),
+				}})
 			}
 			// Mods that would not work (wrong Minecraft version, missing
 			// loader) are offered but not ticked, and neither are those the
@@ -439,10 +443,38 @@ func (s *Server) compare(g games.Game, loc games.Location, sources []source, res
 	return items, others
 }
 
+// packsOf picks the downloads that bring an overhaul.
+func packsOf(all []analysis) games.Packs {
+	var out games.Packs
+	for _, a := range all {
+		if slices.ContainsFunc(a.found, func(f games.Found) bool { return f.Overhaul }) {
+			out = append(out, a.found)
+		}
+	}
+	return out
+}
+
+// packs looks for them in the download folder. That is only needed when an
+// overhaul is installed.
+func (s *Server) packs(g games.Game, inst []games.Installed) games.Packs {
+	if !slices.ContainsFunc(inst, func(it games.Installed) bool { return it.Overhaul }) {
+		return nil
+	}
+	var all []analysis
+	for _, src := range s.listSources() {
+		all = append(all, s.analyze(g, src))
+	}
+	return packsOf(all)
+}
+
 // replacesNote tells before an install which overhaul it takes out. names
 // are all mods that go, one per line.
 func replacesNote(room games.Room) games.Note {
-	return games.Note{Code: "replaces_overhaul", Level: "warn", Params: map[string]string{
+	code := "replaces_overhaul"
+	if room.Guess {
+		code = "replaces_overhaul_guess"
+	}
+	return games.Note{Code: code, Level: "warn", Params: map[string]string{
 		"mod": joinNames(room.Overhauls, ", "), "n": strconv.Itoa(len(room.Mods)), "names": joinNames(room.Mods, "\n"),
 	}}
 }
@@ -624,7 +656,7 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 					found = append(found, x.f)
 				}
 			}
-			room = sd.MakeRoom(inst, m, read[from].found, found)
+			room = sd.MakeRoom(inst, m, read[from].found, found, s.packs(g, inst))
 		}
 	}
 	// Kept open for all mods of a pack: a solid 7z or rar would otherwise be
@@ -632,7 +664,7 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 	// downloads, and Windows does not move files that are open.
 	opened := sources{}
 	defer opened.close()
-	if err := s.prepare(g, loc, inst, room.Mods, m.Root, want, opened); err != nil {
+	if err := s.prepare(g, loc, inst, room.Gone(), m.Root, want, opened); err != nil {
 		fail(w, http.StatusConflict, "no_space", err, "folder", err.dir,
 			"need", strconv.FormatInt(err.need, 10), "free", strconv.FormatInt(err.free, 10))
 		return
@@ -644,9 +676,9 @@ func (s *Server) handleInstall(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, errorCode(err), err, "mod", want[0].f.Name)
 		return
 	}
-	if len(room.Mods) > 0 {
-		if err := removeMods(tx, room.Mods); err != nil {
-			s.abort(w, tx, m, err, room.Mods[0].Name)
+	if old := room.Gone(); len(old) > 0 {
+		if err := removeMods(tx, old); err != nil {
+			s.abort(w, tx, m, err, old[0].Name)
 			return
 		}
 		if len(room.Overhauls) > 0 {
@@ -769,7 +801,8 @@ func (s *Server) applyMod(tx *install.Tx, g games.Game, x wantedMod, plan instal
 	if err != nil {
 		return err
 	}
-	tx.From(filepath.Base(x.src.path))
+	// The size tells two files with the same name apart, "Mods.zip" is common.
+	tx.From(fmt.Sprintf("%s %d", filepath.Base(x.src.path), x.src.info.Size()))
 	defer tx.From("")
 	if err := tx.Apply(src, plan); err != nil {
 		return err
@@ -882,23 +915,30 @@ func (s *Server) handleInstalled(w http.ResponseWriter, r *http.Request) {
 		resp["last"] = map[string]any{"id": h[0].ID, "time": h[0].Time, "action": h[0].Action, "mods": h[0].Mods, "old": h[0].Old, "unfinished": h[0].Unfinished}
 		// An overhaul that was taken out still fills the drive.
 		for _, r := range h {
-			if n, bytes := r.Removed(); r.Old != "" && n > 0 && !r.Unfinished {
-				resp["kept"] = map[string]any{"id": r.ID, "mod": r.Old, "n": n, "size": bytes}
+			if folders, bytes := r.Removed(); r.Old != "" && len(folders) > 0 && !r.Unfinished {
+				resp["kept"] = map[string]any{"id": r.ID, "mod": r.Old, "names": folders, "size": bytes}
 				break
 			}
 		}
 	}
 	if sd, ok := g.(*games.SevenDays); ok {
 		// What the interface offers to remove together.
-		with := map[string][]string{}
+		type together struct {
+			Names []string `json:"names"`
+			Guess bool     `json:"guess"`
+		}
+		with := map[string]together{}
+		packs := s.packs(g, items)
 		for _, it := range items {
 			if !it.Overhaul {
 				continue
 			}
-			if all := sd.OverhaulMods(items, m, it); len(all) > 1 {
-				for _, x := range all {
-					with[it.ID] = append(with[it.ID], x.Name)
+			if all, guess := sd.OverhaulMods(items, m, it, packs); len(all) > 1 {
+				x := together{Guess: guess}
+				for _, y := range all {
+					x.Names = append(x.Names, y.Name)
 				}
+				with[it.ID] = x
 			}
 		}
 		resp["overhauls"] = with
@@ -975,14 +1015,13 @@ func (s *Server) handleRemove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	mods := []games.Installed{it}
-	sd, _ := g.(*games.SevenDays)
-	whole := req.All && it.Overhaul && sd != nil
-	if whole {
+	if sd, ok := g.(*games.SevenDays); ok && req.All && it.Overhaul {
 		m := games.Manager(loc)
-		mods = sd.OverhaulMods(g.Installed(loc, m), m, it)
+		inst := g.Installed(loc, m)
+		mods, _ = sd.OverhaulMods(inst, m, it, s.packs(g, inst))
 	}
 	if !s.change(w, g, loc, "remove", it.Name, func(tx *install.Tx) error {
-		if whole {
+		if it.Overhaul {
 			tx.Replaces(it.Name)
 		}
 		return removeMods(tx, mods)

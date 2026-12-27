@@ -107,7 +107,8 @@ type Entry struct {
 	// moment. Size is how big it was.
 	Removed bool  `json:"removed,omitempty"`
 	Size    int64 `json:"size,omitempty"`
-	// From is the download it came from. Old versions did not note it.
+	// From is the download it came from, its name and size. Old versions did
+	// not note it.
 	From string `json:"from,omitempty"`
 }
 
@@ -509,7 +510,8 @@ func (tx *Tx) WriteFile(dst string, data []byte) error {
 // see Record.Old.
 func (tx *Tx) Replaces(name string) { tx.rec.Old = name }
 
-// From notes which download the next changes come from, see Entry.From.
+// From notes which download the next changes come from, see Entry.From. ""
+// ends that.
 func (tx *Tx) From(download string) { tx.from = download }
 
 // Commit finishes the transaction and keeps its backup for undo. If that
